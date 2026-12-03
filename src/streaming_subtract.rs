@@ -36,7 +36,7 @@ use datafusion_bio_function_ranges::array_utils::{ContigArray, PosArray, get_joi
 use futures::StreamExt;
 
 use crate::types::Cols;
-use crate::index_file::SubtractIndex;
+use crate::index_file::{CoveredIntervals, SubtractIndex};
 
 /// `probe` (df1) minus the intervals of `index` (df2), as a stream with `schema`.
 pub fn subtract_stream(
@@ -89,8 +89,7 @@ fn subtract_batch(batch: &RecordBatch, index: &SubtractIndex, cols: &Cols, stric
     let (contigs, starts, ends) = probe_columns(batch, cols)?;
 
     let (mut rows, mut out_starts, mut out_ends) = (Vec::new(), Vec::new(), Vec::new());
-    let mut hits: Vec<(i64, i64)> = Vec::new();
-    let mut cached: Option<(&str, Option<&coitrees::COITree<(), u32>>)> = None;
+    let mut cached: Option<(&str, Option<&CoveredIntervals>)> = None;
     for i in 0..batch.num_rows() {
         if contig_nulls.as_ref().is_some_and(|n| n.is_null(i)) {
             continue;
@@ -102,32 +101,28 @@ fn subtract_batch(batch: &RecordBatch, index: &SubtractIndex, cols: &Cols, stric
             continue;
         }
         let contig = contigs.value(i);
-        let tree = match cached {
-            Some((name, tree)) if name == contig => tree,
+        let covered = match cached {
+            Some((name, covered)) if name == contig => covered,
             _ => {
-                let tree = index.trees.get(contig);
-                cached = Some((contig, tree));
-                tree
+                let covered = index.contigs.get(contig);
+                cached = Some((contig, covered));
+                covered
             }
         };
-        hits.clear();
-        if let Some(tree) = tree {
-            // Narrowed under `strict`, so the end-inclusive tree query is the half-open overlap.
-            let (qs, qe) = if strict { (qs + 1, qe - 1) } else { (qs, qe) };
-            coitrees::IntervalTree::query(tree, qs, qe, |node| {
-                let node = coitrees::GenericInterval::<()>::first(node) as i64..=coitrees::GenericInterval::<()>::last(node) as i64;
-                hits.push((*node.start(), *node.end()));
-            });
-            hits.sort_unstable();
-        }
         let mut cursor = ls;
-        for &(rs, re) in &hits {
-            if rs > cursor {
-                rows.push(i as u32);
-                out_starts.push(cursor);
-                out_ends.push(if strict { rs } else { rs - 1 });
+        if let Some(covered) = covered {
+            // Narrowed under `strict`, so the closed range is the half-open overlap (as the tree
+            // query was); the union intervals in range are ascending, the cursor as before.
+            let (lo, hi) = if strict { (qs + 1, qe - 1) } else { (qs, qe) };
+            for k in covered.overlapping(lo, hi) {
+                let (rs, re) = (i64::from(covered.starts[k]), i64::from(covered.ends[k]));
+                if rs > cursor {
+                    rows.push(i as u32);
+                    out_starts.push(cursor);
+                    out_ends.push(if strict { rs } else { rs - 1 });
+                }
+                cursor = cursor.max(if strict { re } else { re + 1 });
             }
-            cursor = cursor.max(if strict { re } else { re + 1 });
         }
         if if strict { cursor < le } else { cursor <= le } {
             rows.push(i as u32);
@@ -182,8 +177,8 @@ mod tests {
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
     }
 
-    fn index(df2: &[(&str, i32, i32)]) -> SubtractIndex {
-        let rows = RecordBatch::try_new(
+    fn df2_batch(df2: &[(&str, i32, i32)]) -> RecordBatch {
+        RecordBatch::try_new(
             Arc::new(Schema::new(vec![
                 Field::new("contig", DataType::Utf8, false),
                 Field::new("pos_start", DataType::Int32, false),
@@ -195,18 +190,109 @@ mod tests {
                 Arc::new(Int32Array::from_iter_values(df2.iter().map(|r| r.2))),
             ],
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn index(df2: &[(&str, i32, i32)], strict: bool) -> SubtractIndex {
+        SubtractIndex::from_batches(vec![df2_batch(df2)], ("contig", "pos_start", "pos_end"), strict).unwrap()
+    }
+
+    /// The rows of `subtract_batch` in the order it emits them.
+    fn subtract_in_order(df1: &RecordBatch, df2: &[(&str, i32, i32)], strict: bool) -> Vec<(String, i64, i64)> {
+        let cols = Cols("contig".into(), "pos_start".into(), "pos_end".into());
+        let out = subtract_batch(df1, &index(df2, strict), &cols, strict, &df1.schema()).unwrap();
+        let (c, s, e) = (out.column(0).as_string::<i32>(), out.column(1).as_primitive::<Int64Type>(), out.column(2).as_primitive::<Int64Type>());
+        (0..out.num_rows()).map(|i| (c.value(i).to_string(), s.value(i), e.value(i))).collect()
+    }
+
+    /// The previous algorithm, kept as the oracle of the union index: per probe row, a query of a
+    /// tree of the raw df2 intervals, the hits sorted, then the same cursor.
+    fn subtract_with_trees(df1: &RecordBatch, df2: &[(&str, i32, i32)], strict: bool) -> Vec<(String, i64, i64)> {
         let trees = if df2.is_empty() {
             AHashMap::new()
         } else {
-            build_coitree_from_batches(vec![rows], ("contig", "pos_start", "pos_end"), false).unwrap()
+            build_coitree_from_batches(vec![df2_batch(df2)], ("contig", "pos_start", "pos_end"), false).unwrap()
         };
-        SubtractIndex { trees }
+        let (c, s, e) = (df1.column(0).as_string::<i32>(), df1.column(1).as_primitive::<Int64Type>(), df1.column(2).as_primitive::<Int64Type>());
+        let mut out = Vec::new();
+        for i in 0..df1.num_rows() {
+            let (ls, le) = (s.value(i), e.value(i));
+            if if strict { ls >= le } else { ls > le } {
+                continue;
+            }
+            let mut hits: Vec<(i64, i64)> = Vec::new();
+            if let Some(tree) = trees.get(c.value(i)) {
+                let (qs, qe) = (ls as i32, le as i32);
+                let (qs, qe) = if strict { (qs + 1, qe - 1) } else { (qs, qe) };
+                coitrees::IntervalTree::query(tree, qs, qe, |node| {
+                    hits.push((coitrees::GenericInterval::<()>::first(node) as i64, coitrees::GenericInterval::<()>::last(node) as i64));
+                });
+                hits.sort_unstable();
+            }
+            let mut cursor = ls;
+            for &(rs, re) in &hits {
+                if rs > cursor {
+                    out.push((c.value(i).to_string(), cursor, if strict { rs } else { rs - 1 }));
+                }
+                cursor = cursor.max(if strict { re } else { re + 1 });
+            }
+            if if strict { cursor < le } else { cursor <= le } {
+                out.push((c.value(i).to_string(), cursor, le));
+            }
+        }
+        out
+    }
+
+    /// A small deterministic generator (no extra dependency).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, bound: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % bound
+        }
+    }
+
+    #[test]
+    fn union_subtract_matches_tree_subtract() {
+        let names = ["c1", "c2", "c3", "c4"];
+        let mut rng = Lcg(20261204);
+        for case in 0..400 {
+            let contigs = 1 + rng.next(3) as usize;
+            let mut df2: Vec<(&str, i32, i32)> = Vec::new();
+            for _ in 0..rng.next(61) {
+                if !df2.is_empty() && rng.next(8) == 0 {
+                    df2.push(*df2.last().unwrap()); // duplicate
+                    continue;
+                }
+                let start = rng.next(200) as i32;
+                df2.push((names[rng.next(contigs as u64) as usize], start, start + rng.next(15) as i32));
+            }
+            let mut df1: Vec<(&str, i64, i64)> = Vec::new();
+            for _ in 0..rng.next(41) {
+                let start = rng.next(220) as i64;
+                let end = if rng.next(10) == 0 { start - 1 } else { start + rng.next(40) as i64 };
+                df1.push((names[rng.next(contigs as u64 + 1) as usize], start, end));
+            }
+            let probe = batch(&df1, None);
+            for strict in [false, true] {
+                assert_eq!(
+                    subtract_in_order(&probe, &df2, strict),
+                    subtract_with_trees(&probe, &df2, strict),
+                    "case {case}, strict {strict}, df1 {df1:?}, df2 {df2:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inverted_df2_interval_covers_nothing() {
+        let df1 = batch(&[("c", 0, 100)], None);
+        assert_eq!(subtract(&df1, &[("c", 50, 40)], false).unwrap(), rows(&[("c", 0, 100)]));
     }
 
     fn subtract(df1: &RecordBatch, df2: &[(&str, i32, i32)], strict: bool) -> Result<Vec<(String, i64, i64)>> {
         let cols = Cols("contig".into(), "pos_start".into(), "pos_end".into());
-        let out = subtract_batch(df1, &index(df2), &cols, strict, &df1.schema())?;
+        let out = subtract_batch(df1, &index(df2, strict), &cols, strict, &df1.schema())?;
         let (c, s, e) = (out.column(0).as_string::<i32>(), out.column(1).as_primitive::<Int64Type>(), out.column(2).as_primitive::<Int64Type>());
         let mut rows: Vec<_> = (0..out.num_rows()).map(|i| (c.value(i).to_string(), s.value(i), e.value(i))).collect();
         rows.sort();
@@ -259,7 +345,7 @@ mod tests {
     fn extra_columns_follow_df1_row() {
         let df1 = batch(&[("chr1", 0, 100), ("chr1", 200, 300)], Some(&["a", "b"]));
         let cols = Cols("contig".into(), "pos_start".into(), "pos_end".into());
-        let out = subtract_batch(&df1, &index(&[("chr1", 40, 60), ("chr1", 250, 260)]), &cols, true, &df1.schema()).unwrap();
+        let out = subtract_batch(&df1, &index(&[("chr1", 40, 60), ("chr1", 250, 260)], true), &cols, true, &df1.schema()).unwrap();
         let names: Vec<&str> = (0..out.num_rows()).map(|i| out.column(3).as_string::<i32>().value(i)).collect();
         let starts: Vec<i64> = (0..out.num_rows()).map(|i| out.column(1).as_primitive::<Int64Type>().value(i)).collect();
         assert_eq!(names, vec!["a", "a", "b", "b"]);
@@ -293,7 +379,7 @@ mod tests {
         // The same result as from Utf8 / Int64 columns.
         let wide = batch(&rows.map(|(c, s, e)| (c, i64::from(s), i64::from(e))), None);
         let df2 = [("chr1", 50, 250), ("chr2", 10, 20)];
-        let out = subtract_batch(&view, &index(&df2), &cols, true, &wide.schema()).unwrap();
+        let out = subtract_batch(&view, &index(&df2, true), &cols, true, &wide.schema()).unwrap();
         let (c, s, e) = (out.column(0).as_string::<i32>(), out.column(1).as_primitive::<Int64Type>(), out.column(2).as_primitive::<Int64Type>());
         let mut got: Vec<_> = (0..out.num_rows()).map(|i| (c.value(i).to_string(), s.value(i), e.value(i))).collect();
         got.sort();

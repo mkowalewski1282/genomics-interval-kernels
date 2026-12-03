@@ -5,7 +5,7 @@
 //! index (`index_lock.rs`) and mapped into memory by every executor process on the host. The
 //! file is never written after it is renamed into place, so all processes share its pages.
 //!
-//! Layout. The header is the schema metadata: `magic` (`BGIDX001`), `version` (`1`), `kind`,
+//! Layout. The header is the schema metadata: `magic` (`BGIDX001`), `version` (`2` - subtract stores union intervals since 2), `kind`,
 //! `coitrees_variant` (`coitrees::VARIANT`: a tree written by one variant cannot be read by
 //! another) and `node_size` (bytes of a tree node of this kind). A mismatch is a query error
 //! naming the field. Then one record batch per array ("section"): `part` (`nodes`, `by_start`,
@@ -39,13 +39,14 @@ use datafusion::arrow::ipc::reader::{FileDecoder, StreamDecoder, read_footer_len
 use datafusion::arrow::ipc::writer::{FileWriter, IpcWriteOptions, StreamWriter};
 use datafusion::arrow::ipc::{MetadataVersion, root_as_footer};
 use datafusion::common::{DataFusionError, Result};
+use datafusion_bio_function_ranges::array_utils::get_join_col_arrays;
 use datafusion_bio_function_ranges::PrebuiltBuildSide;
 use datafusion_bio_function_ranges::interval_tree::CountOverlapIndex;
 use datafusion_bio_function_ranges::nearest_index::{NearestIntervalIndex, Position};
 use memmap2::Mmap;
 
 pub const INDEX_MAGIC: &str = "BGIDX001";
-pub const INDEX_FORMAT_VERSION: &str = "1";
+pub const INDEX_FORMAT_VERSION: &str = "2";
 /// Alignment of every buffer in the file (the largest node alignment is 32 bytes: AVX).
 const ALIGNMENT: usize = 64;
 
@@ -74,17 +75,81 @@ impl IndexKind {
     fn node_size(self) -> usize {
         match self {
             IndexKind::Overlap | IndexKind::Nearest => coitrees::node_size::<Position, u32>(),
-            IndexKind::Coverage | IndexKind::Subtract => coitrees::node_size::<(), u32>(),
-            IndexKind::Count => 0,
+            IndexKind::Coverage => coitrees::node_size::<(), u32>(),
+            IndexKind::Count | IndexKind::Subtract => 0,
         }
     }
 }
 
-/// The index of subtract: a tree of the df2 intervals per chromosome, with their raw bounds -
-/// empty intervals (start = end) included, which the tree query returns like any other
-/// (`streaming_subtract.rs`).
+/// The index of subtract: per chromosome, the union of the df2 intervals - sorted, disjoint,
+/// merged with subtract's touching rule (`strict`: an interval starting at or before the current
+/// end joins it; otherwise also one starting right after it). Subtract depends only on the union
+/// of df2, so a probe row reads the few union intervals in its range instead of querying a tree
+/// of the raw intervals and sorting the hits (`streaming_subtract.rs`). Inverted intervals
+/// (start > end) cover no position and are left out.
 pub struct SubtractIndex {
-    pub trees: AHashMap<String, COITree<(), u32>>,
+    pub contigs: AHashMap<String, CoveredIntervals>,
+}
+
+/// The union intervals of one chromosome: `starts` and `ends` ascending (closed bounds).
+pub struct CoveredIntervals {
+    pub starts: SliceStorage<i32>,
+    pub ends: SliceStorage<i32>,
+}
+
+impl CoveredIntervals {
+    /// The indices of the union intervals overlapping the closed range `[lo, hi]` (`lo > hi` -
+    /// the strict narrowing of a one-base probe - is answered like the tree query was).
+    pub fn overlapping(&self, lo: i32, hi: i32) -> Range<usize> {
+        let first = self.ends.partition_point(|&end| end < lo);
+        let last = self.starts.partition_point(|&start| start <= hi);
+        first..last.max(first)
+    }
+}
+
+impl SubtractIndex {
+    /// The union of the df2 intervals of `batches` (`columns`: chromosome, start, end), merged
+    /// with the touching rule of `strict`.
+    pub fn from_batches(batches: Vec<RecordBatch>, columns: (&str, &str, &str), strict: bool) -> Result<Self> {
+        let mut raw: AHashMap<String, Vec<(i32, i32)>> = AHashMap::new();
+        for batch in batches {
+            let (contigs, starts, ends) = get_join_col_arrays(&batch, columns)?;
+            let (starts, ends) = (starts.resolve()?, ends.resolve()?);
+            for i in 0..batch.num_rows() {
+                if starts[i] > ends[i] {
+                    continue;
+                }
+                let contig = contigs.value(i);
+                match raw.get_mut(contig) {
+                    Some(intervals) => intervals.push((starts[i], ends[i])),
+                    None => {
+                        raw.insert(contig.to_owned(), vec![(starts[i], ends[i])]);
+                    }
+                }
+            }
+        }
+        let mut contigs = AHashMap::new();
+        for (contig, mut intervals) in raw {
+            intervals.sort_unstable();
+            let (mut starts, mut ends): (Vec<i32>, Vec<i32>) = (Vec::new(), Vec::new());
+            for (start, end) in intervals {
+                // The cursor of `subtract_batch` moves to `end` (strict) or `end + 1`: an interval
+                // starting at or before that position leaves no gap - it joins the union interval.
+                let joins = ends.last().is_some_and(|&last| {
+                    if strict { start <= last } else { i64::from(start) <= i64::from(last) + 1 }
+                });
+                if joins {
+                    let last = ends.last_mut().expect("joins implies a union interval");
+                    *last = (*last).max(end);
+                } else {
+                    starts.push(start);
+                    ends.push(end);
+                }
+            }
+            contigs.insert(contig, CoveredIntervals { starts: starts.into(), ends: ends.into() });
+        }
+        Ok(SubtractIndex { contigs })
+    }
 }
 
 /// An index, built in memory or loaded from an index file.
@@ -285,8 +350,9 @@ fn write_sections(data: &IndexData, mut emit: impl FnMut(Section) -> Result<()>)
             }
         }
         IndexData::Subtract(index) => {
-            for (contig, tree) in sorted(&index.trees) {
-                emit(Section::tree("nodes", Some(contig.clone()), None, tree))?;
+            for (contig, covered) in sorted(&index.contigs) {
+                emit(Section::array("starts", contig, &covered.starts))?;
+                emit(Section::array("ends", contig, &covered.ends))?;
             }
         }
     }
@@ -493,11 +559,13 @@ impl Loaded {
                 IndexData::Count(Arc::new(indexes))
             }
             IndexKind::Subtract => {
-                let mut trees = AHashMap::new();
-                for s in parts("nodes") {
-                    trees.insert(Self::contig(s, path)?.clone(), self.tree::<()>(s, path)?);
+                let mut contigs = AHashMap::new();
+                for s in parts("starts") {
+                    let contig = Self::contig(s, path)?;
+                    let ends = self.of("ends", contig, path)?;
+                    contigs.insert(contig.clone(), CoveredIntervals { starts: self.array(s, path)?, ends: self.array(ends, path)? });
                 }
-                IndexData::Subtract(Arc::new(SubtractIndex { trees }))
+                IndexData::Subtract(Arc::new(SubtractIndex { contigs }))
             }
         })
     }
@@ -549,8 +617,7 @@ mod tests {
     }
 
     fn subtract_index() -> SubtractIndex {
-        let batch = interval_batch(1_000, 23);
-        SubtractIndex { trees: build_coitree_from_batches(vec![batch], COLS, false).unwrap() }
+        SubtractIndex::from_batches(vec![interval_batch(1_000, 23)], COLS, false).unwrap()
     }
 
     fn written(dir: &Path, data: &IndexData) -> PathBuf {
@@ -637,17 +704,16 @@ mod tests {
             assert_eq!(indexes[contig].parts(), index.parts());
         }
 
-        // subtract: a tree per chromosome and the empty intervals
+        // subtract: the union intervals per chromosome
         let built = subtract_index();
         let path = written(dir.path(), &IndexData::Subtract(Arc::new(subtract_index())));
         let IndexData::Subtract(loaded) = open_index_file(&path, IndexKind::Subtract).unwrap() else {
             panic!("not a subtract index")
         };
-        assert_eq!(loaded.trees.len(), built.trees.len());
-        for (contig, tree) in &built.trees {
-            for (first, last) in queries(4) {
-                assert_eq!(loaded.trees[contig].query_count(first, last), tree.query_count(first, last));
-            }
+        assert_eq!(loaded.contigs.len(), built.contigs.len());
+        for (contig, covered) in &built.contigs {
+            assert_eq!(&*loaded.contigs[contig].starts, &*covered.starts);
+            assert_eq!(&*loaded.contigs[contig].ends, &*covered.ends);
         }
     }
 
@@ -662,7 +728,7 @@ mod tests {
         let good = Header::current(IndexKind::Count);
         for (field, header) in [
             ("magic", Header { magic: "BGIDX000".into(), ..good.clone() }),
-            ("version", Header { version: "2".into(), ..good.clone() }),
+            ("version", Header { version: "1".into(), ..good.clone() }),
             ("coitrees_variant", Header { coitrees_variant: "neon-or-other".into(), ..good.clone() }),
             ("node_size", Header { node_size: "7".into(), ..good.clone() }),
         ] {

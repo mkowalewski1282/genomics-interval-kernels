@@ -316,11 +316,10 @@ impl IndexJob {
                     IndexData::Count(Arc::new(build_count_index_from_batches(batches, self.cols.as_refs())?))
                 })
             }
-            ProbeOp::Subtract { .. } => {
-                // Raw bounds (no merging): the streaming subtract cuts with every df2 interval.
+            ProbeOp::Subtract { strict } => {
+                // The union of df2 merged with the touching rule of this query's `strict`.
                 let batches = collect(Arc::clone(&self.template), Arc::clone(&self.context)).await?;
-                let trees = build_coitree_from_batches(batches, self.cols.as_refs(), false)?;
-                Ok(IndexData::Subtract(Arc::new(SubtractIndex { trees })))
+                Ok(IndexData::Subtract(Arc::new(SubtractIndex::from_batches(batches, self.cols.as_refs(), strict)?)))
             }
         }
     }
@@ -343,7 +342,8 @@ fn indexed_rows(data: &IndexData) -> usize {
         IndexData::Nearest { batch, .. } => batch.num_rows(),
         IndexData::Coverage(trees) => trees.values().map(coitrees::IntervalTree::len).sum(),
         IndexData::Count(indexes) => indexes.values().map(|i| i.parts().0.len()).sum(),
-        IndexData::Subtract(index) => index.trees.values().map(coitrees::IntervalTree::len).sum(),
+        // Subtract: the union intervals (fewer than the input rows where df2 overlaps itself).
+        IndexData::Subtract(index) => index.contigs.values().map(|c| c.starts.len()).sum(),
     }
 }
 
@@ -374,7 +374,7 @@ fn approx_bytes(data: &IndexData) -> u64 {
             indexes.values().map(|i| std::mem::size_of_val(i.parts().0) * 2).sum::<usize>() as u64
         }
         IndexData::Subtract(index) => {
-            index.trees.values().map(|t| t.raw_parts().node_count * coitrees::node_size::<(), u32>()).sum::<usize>() as u64
+            index.contigs.values().map(|c| std::mem::size_of_val(&*c.starts) * 2).sum::<usize>() as u64
         }
     }
 }
