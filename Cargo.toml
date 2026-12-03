@@ -43,3 +43,9 @@ tempfile = "3.27"
 # development machine; the tests do not need it.
 [profile.dev]
 debug = false
+
+# coitrees debug-asserts first <= last when it builds a tree. Release builds (the engines) accept
+# inverted intervals; subtract's tests compare the union index with the previous tree-based
+# algorithm on them (`streaming_subtract.rs`), so the test builds behave like release here.
+[profile.dev.package.coitrees]
+debug-assertions = false

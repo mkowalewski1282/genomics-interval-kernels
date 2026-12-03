@@ -343,7 +343,10 @@ fn indexed_rows(data: &IndexData) -> usize {
         IndexData::Coverage(trees) => trees.values().map(coitrees::IntervalTree::len).sum(),
         IndexData::Count(indexes) => indexes.values().map(|i| i.parts().0.len()).sum(),
         // Subtract: the union intervals (fewer than the input rows where df2 overlaps itself).
-        IndexData::Subtract(index) => index.contigs.values().map(|c| c.starts.len()).sum(),
+        IndexData::Subtract(index) => {
+            index.contigs.values().map(|c| c.starts.len()).sum::<usize>()
+                + index.trees.values().map(coitrees::IntervalTree::len).sum::<usize>()
+        }
     }
 }
 
@@ -374,7 +377,9 @@ fn approx_bytes(data: &IndexData) -> u64 {
             indexes.values().map(|i| std::mem::size_of_val(i.parts().0) * 2).sum::<usize>() as u64
         }
         IndexData::Subtract(index) => {
-            index.contigs.values().map(|c| std::mem::size_of_val(&*c.starts) * 2).sum::<usize>() as u64
+            (index.contigs.values().map(|c| std::mem::size_of_val(&*c.starts) * 2).sum::<usize>()
+                + index.trees.values().map(|t| t.raw_parts().node_count * coitrees::node_size::<(), u32>()).sum::<usize>())
+                as u64
         }
     }
 }

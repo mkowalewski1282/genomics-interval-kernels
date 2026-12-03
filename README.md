@@ -23,7 +23,7 @@ difference between the engines' measurements comes from the engines, not from th
 | `plan` | `plan_operation`: the plan of one query over the engine's probe input (`ProbeSource`); `result_schema`; the indexed side of overlap |
 | `indexed_probe` | `IndexedProbeExec`: overlap, nearest, coverage and subtract in one stage with an index built once (`index_builds_in_process` counts the builds) |
 | `index_file`, `index_lock`, `index_registry` | the index in a file mapped without a copy (index mode shared), built once per host under a lock file; the per-process registry of the current query's indexes |
-| `streaming_subtract` | subtract streamed over the union of the indexed side's intervals (sorted, merged with the touching rule of `strict`; a range lookup per probe row, no per-row tree query or sort) |
+| `streaming_subtract` | subtract streamed over the union of the indexed side's intervals (sorted, merged with the touching rule of `strict`; a range lookup per probe row, no per-row tree query or sort; a chromosome with inverted df2 intervals keeps the tree of its raw intervals, as before) |
 | `two_phase_merge` | `PartialMergeExec` on every part, `FinalMergeExec` gluing the parts at their seams |
 | `result_sink` | `ResultSinkExec`: one row `{rows, checksum}` per partition (result mode A) |
 | `checksum` | a row-order-independent checksum of a result |

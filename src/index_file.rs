@@ -75,8 +75,8 @@ impl IndexKind {
     fn node_size(self) -> usize {
         match self {
             IndexKind::Overlap | IndexKind::Nearest => coitrees::node_size::<Position, u32>(),
-            IndexKind::Coverage => coitrees::node_size::<(), u32>(),
-            IndexKind::Count | IndexKind::Subtract => 0,
+            IndexKind::Coverage | IndexKind::Subtract => coitrees::node_size::<(), u32>(),
+            IndexKind::Count => 0,
         }
     }
 }
@@ -85,10 +85,14 @@ impl IndexKind {
 /// merged with subtract's touching rule (`strict`: an interval starting at or before the current
 /// end joins it; otherwise also one starting right after it). Subtract depends only on the union
 /// of df2, so a probe row reads the few union intervals in its range instead of querying a tree
-/// of the raw intervals and sorting the hits (`streaming_subtract.rs`). Inverted intervals
-/// (start > end) cover no position and are left out.
+/// of the raw intervals and sorting the hits (`streaming_subtract.rs`). A chromosome with an
+/// inverted interval (`strict`: start > end; otherwise start > end + 1 - start = end + 1 is a
+/// zero-length split point and stays in the union) keeps the tree of its raw intervals in
+/// `trees`: the cursor cuts at both bounds of an inverted interval, which no union reproduces
+/// (the previous algorithm and polars-bio do the same).
 pub struct SubtractIndex {
     pub contigs: AHashMap<String, CoveredIntervals>,
+    pub trees: AHashMap<String, COITree<(), u32>>,
 }
 
 /// The union intervals of one chromosome: `starts` and `ends` ascending (closed bounds).
@@ -116,9 +120,6 @@ impl SubtractIndex {
             let (contigs, starts, ends) = get_join_col_arrays(&batch, columns)?;
             let (starts, ends) = (starts.resolve()?, ends.resolve()?);
             for i in 0..batch.num_rows() {
-                if starts[i] > ends[i] {
-                    continue;
-                }
                 let contig = contigs.value(i);
                 match raw.get_mut(contig) {
                     Some(intervals) => intervals.push((starts[i], ends[i])),
@@ -128,8 +129,16 @@ impl SubtractIndex {
                 }
             }
         }
-        let mut contigs = AHashMap::new();
+        let (mut contigs, mut trees) = (AHashMap::new(), AHashMap::new());
         for (contig, mut intervals) in raw {
+            let inverted = |&(start, end): &(i32, i32)| {
+                if strict { start > end } else { i64::from(start) > i64::from(end) + 1 }
+            };
+            if intervals.iter().any(inverted) {
+                let nodes: Vec<Interval<()>> = intervals.iter().map(|&(start, end)| Interval::new(start, end, ())).collect();
+                trees.insert(contig, <COITree<(), u32> as coitrees::IntervalTree>::new(&nodes));
+                continue;
+            }
             intervals.sort_unstable();
             let (mut starts, mut ends): (Vec<i32>, Vec<i32>) = (Vec::new(), Vec::new());
             for (start, end) in intervals {
@@ -148,7 +157,7 @@ impl SubtractIndex {
             }
             contigs.insert(contig, CoveredIntervals { starts: starts.into(), ends: ends.into() });
         }
-        Ok(SubtractIndex { contigs })
+        Ok(SubtractIndex { contigs, trees })
     }
 }
 
@@ -353,6 +362,9 @@ fn write_sections(data: &IndexData, mut emit: impl FnMut(Section) -> Result<()>)
             for (contig, covered) in sorted(&index.contigs) {
                 emit(Section::array("starts", contig, &covered.starts))?;
                 emit(Section::array("ends", contig, &covered.ends))?;
+            }
+            for (contig, tree) in sorted(&index.trees) {
+                emit(Section::tree("nodes", Some(contig.clone()), None, tree))?;
             }
         }
     }
@@ -565,7 +577,11 @@ impl Loaded {
                     let ends = self.of("ends", contig, path)?;
                     contigs.insert(contig.clone(), CoveredIntervals { starts: self.array(s, path)?, ends: self.array(ends, path)? });
                 }
-                IndexData::Subtract(Arc::new(SubtractIndex { contigs }))
+                let mut trees = AHashMap::new();
+                for s in parts("nodes") {
+                    trees.insert(Self::contig(s, path)?.clone(), self.tree::<()>(s, path)?);
+                }
+                IndexData::Subtract(Arc::new(SubtractIndex { contigs, trees }))
             }
         })
     }

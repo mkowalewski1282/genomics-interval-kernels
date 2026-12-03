@@ -89,7 +89,8 @@ fn subtract_batch(batch: &RecordBatch, index: &SubtractIndex, cols: &Cols, stric
     let (contigs, starts, ends) = probe_columns(batch, cols)?;
 
     let (mut rows, mut out_starts, mut out_ends) = (Vec::new(), Vec::new(), Vec::new());
-    let mut cached: Option<(&str, Option<&CoveredIntervals>)> = None;
+    let mut cached: Option<(&str, Option<&CoveredIntervals>, Option<&coitrees::COITree<(), u32>>)> = None;
+    let mut hits: Vec<(i64, i64)> = Vec::new();
     for i in 0..batch.num_rows() {
         if contig_nulls.as_ref().is_some_and(|n| n.is_null(i)) {
             continue;
@@ -101,16 +102,33 @@ fn subtract_batch(batch: &RecordBatch, index: &SubtractIndex, cols: &Cols, stric
             continue;
         }
         let contig = contigs.value(i);
-        let covered = match cached {
-            Some((name, covered)) if name == contig => covered,
+        let (covered, tree) = match cached {
+            Some((name, covered, tree)) if name == contig => (covered, tree),
             _ => {
-                let covered = index.contigs.get(contig);
-                cached = Some((contig, covered));
-                covered
+                let (covered, tree) = (index.contigs.get(contig), index.trees.get(contig));
+                cached = Some((contig, covered, tree));
+                (covered, tree)
             }
         };
         let mut cursor = ls;
-        if let Some(covered) = covered {
+        if let Some(tree) = tree {
+            // A chromosome with inverted df2 intervals: the per-row tree query of the raw
+            // intervals, the hits sorted (as before the union index).
+            let (qs, qe) = if strict { (qs + 1, qe - 1) } else { (qs, qe) };
+            hits.clear();
+            coitrees::IntervalTree::query(tree, qs, qe, |node| {
+                hits.push((coitrees::GenericInterval::<()>::first(node) as i64, coitrees::GenericInterval::<()>::last(node) as i64));
+            });
+            hits.sort_unstable();
+            for &(rs, re) in &hits {
+                if rs > cursor {
+                    rows.push(i as u32);
+                    out_starts.push(cursor);
+                    out_ends.push(if strict { rs } else { rs - 1 });
+                }
+                cursor = cursor.max(if strict { re } else { re + 1 });
+            }
+        } else if let Some(covered) = covered {
             // Narrowed under `strict`, so the closed range is the half-open overlap (as the tree
             // query was); the union intervals in range are ascending, the cursor as before.
             let (lo, hi) = if strict { (qs + 1, qe - 1) } else { (qs, qe) };
@@ -217,7 +235,7 @@ mod tests {
         let mut out = Vec::new();
         for i in 0..df1.num_rows() {
             let (ls, le) = (s.value(i), e.value(i));
-            if if strict { ls >= le } else { ls > le } {
+            if df1.column(0).is_null(i) || if strict { ls >= le } else { ls > le } {
                 continue;
             }
             let mut hits: Vec<(i64, i64)> = Vec::new();
@@ -265,7 +283,14 @@ mod tests {
                     continue;
                 }
                 let start = rng.next(200) as i32;
-                df2.push((names[rng.next(contigs as u64) as usize], start, start + rng.next(15) as i32));
+                // Mostly regular intervals; also start = end + 1 (a weak zero-length split point)
+                // and inverted ones (start > end + 1).
+                let end = match rng.next(20) {
+                    0 => start - 1,
+                    1 => start - 2 - rng.next(10) as i32,
+                    _ => start + rng.next(15) as i32,
+                };
+                df2.push((names[rng.next(contigs as u64) as usize], start, end));
             }
             let mut df1: Vec<(&str, i64, i64)> = Vec::new();
             for _ in 0..rng.next(41) {
@@ -273,7 +298,10 @@ mod tests {
                 let end = if rng.next(10) == 0 { start - 1 } else { start + rng.next(40) as i64 };
                 df1.push((names[rng.next(contigs as u64 + 1) as usize], start, end));
             }
-            let probe = batch(&df1, None);
+            let mut probe = batch(&df1, None);
+            if !df1.is_empty() && rng.next(4) == 0 {
+                probe = with_null_contig(&probe, rng.next(df1.len() as u64) as usize);
+            }
             for strict in [false, true] {
                 assert_eq!(
                     subtract_in_order(&probe, &df2, strict),
@@ -284,10 +312,24 @@ mod tests {
         }
     }
 
+    /// `batch` with the chromosome of row `row` set to null.
+    fn with_null_contig(batch: &RecordBatch, row: usize) -> RecordBatch {
+        let c = batch.column(0).as_string::<i32>();
+        let contigs = StringArray::from_iter((0..c.len()).map(|i| if i == row { None } else { Some(c.value(i)) }));
+        let schema = Schema::new(vec![
+            Field::new("contig", DataType::Utf8, true),
+            Field::new("pos_start", DataType::Int64, false),
+            Field::new("pos_end", DataType::Int64, false),
+        ]);
+        RecordBatch::try_new(Arc::new(schema), vec![Arc::new(contigs), Arc::clone(batch.column(1)), Arc::clone(batch.column(2))]).unwrap()
+    }
+
     #[test]
-    fn inverted_df2_interval_covers_nothing() {
+    fn inverted_df2_interval_cuts_as_before() {
+        // As the previous algorithm and polars-bio: an inverted df2 interval is returned for a
+        // wide probe and the cursor cuts at both of its bounds.
         let df1 = batch(&[("c", 0, 100)], None);
-        assert_eq!(subtract(&df1, &[("c", 50, 40)], false).unwrap(), rows(&[("c", 0, 100)]));
+        assert_eq!(subtract(&df1, &[("c", 50, 40)], false).unwrap(), rows(&[("c", 0, 49), ("c", 41, 100)]));
     }
 
     fn subtract(df1: &RecordBatch, df2: &[(&str, i32, i32)], strict: bool) -> Result<Vec<(String, i64, i64)>> {
