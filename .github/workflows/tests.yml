@@ -1,0 +1,47 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      # No debug info (Cargo.toml already has debug = false; this guards against a profile change).
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      # Rust from rust-toolchain.toml (before the cache: the cache key includes the rustc version).
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build
+        run: cargo build --locked
+
+      # Unit tests of the kernels, the index, the planning and the logic patches of the vendored
+      # crates (vendor/PATCH.md), and the dependency boundary (tests/no_engine_deps.rs).
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Disk usage
+        run: df -h / && du -sh target

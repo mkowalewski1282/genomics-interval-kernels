@@ -1,0 +1,17 @@
+# coitrees 0.4.0 (crates.io), vendored with patches - see vendor/PATCH.md.
+# The package section is the upstream Cargo.toml.orig; dropped: the profiles (ignored for a
+# dependency), the example and the dev-dependencies (used only by the upstream tests/ and
+# examples/, which are not copied).
+[package]
+name = "coitrees"
+description = "A very fast data structure for overlap queries on sets of intervals."
+version = "0.4.0"
+authors = ["Daniel C. Jones <djones3@fredhutch.org>"]
+edition = "2021"
+repository = "https://github.com/dcjones/coitrees"
+documentation = "https://docs.rs/coitrees"
+readme = "README.md"
+license-file = "LICENSE"
+
+[features]
+nosimd = []

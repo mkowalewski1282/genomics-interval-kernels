@@ -1,0 +1,8 @@
+# The COITree variant (basic / avx / neon) is chosen at compile time from the target features
+# (coitrees/src/lib.rs). polars-bio 0.37.0 builds its Linux x86_64 wheel with
+# RUSTFLAGS="-Ctarget-cpu=skylake" (publish_to_pypi.yml at tag 0.37.0), which enables AVX2 and
+# selects AVXCOITree; without these flags this crate would get BasicCOITree. The same target CPU
+# keeps the kernels of both engines on the same variant. Other targets keep their defaults
+# (aarch64 enables NEON on its own, as in the polars-bio macOS wheel).
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=skylake"]

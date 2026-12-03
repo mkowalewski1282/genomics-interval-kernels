@@ -1,0 +1,45 @@
+[package]
+name = "genomics-interval-kernels"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Engine-independent interval kernels, index and planning shared by ballista-genomics and sail-genomics"
+repository = "https://github.com/mkowalewski1282/genomics-interval-kernels"
+
+[features]
+# Helpers of the unit tests (random interval batches, a Parquet directory), for the tests of the
+# crates that depend on this one.
+test-util = []
+
+[dependencies]
+datafusion = "=55.2.0"
+# Local copy of datafusion-bio-function-ranges v0.25.0 (DataFusion 55.2; polars-bio 0.37 ships
+# v0.24.0 with the same algorithms - a transitional period) with visibility patches and marked
+# logic patches - see vendor/PATCH.md. Its kernels run inside the nodes of this crate.
+datafusion-bio-function-ranges = { path = "vendor/datafusion-bio-function-ranges" }
+# coitrees 0.4.0 (the interval tree of datafusion-bio-function-ranges) vendored with patches
+# that let a built tree be written to a file and used from mapped memory - see vendor/PATCH.md.
+# A path dependency, also in the vendored datafusion-bio-function-ranges: `[patch.crates-io]`
+# would not reach the crates that depend on this one.
+coitrees = { path = "vendor/coitrees" }
+# The hash map of the trees per chromosome, named when an index is written to and read from a
+# file; the version datafusion-bio-function-ranges uses.
+ahash = "0.8.12"
+# The index file of index mode shared is mapped into memory (index_file.rs).
+memmap2 = "0.9"
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+futures = "0.3"
+# The log line of an index build (index_build_ms=...), read by the benchmark harness.
+tracing = "0.1"
+# Checksum of a result: CRC-32 of the contig.
+crc32fast = "1.5"
+
+[dev-dependencies]
+# Temporary directories in the unit tests.
+tempfile = "3.27"
+
+# Linking DataFusion and the kernels with full debug info exhausts the memory of a small
+# development machine; the tests do not need it.
+[profile.dev]
+debug = false
