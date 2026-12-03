@@ -271,8 +271,8 @@ code, in line with the "patch = pure visibility" rule adopted for Patch 1.
 If this were submitted upstream, a more idiomatic shape would be `pub fn try_new(...)` plus
 getters (encapsulating the computation of `cache`). Our code is prepared for such a change:
 the whole construction of these nodes is confined to the `build_*_exec()` functions in
-`src/bio_phys_codec.rs` and `src/coverage_node.rs`, so swapping the vendored API shape means
-editing those few functions, nothing more.
+`src/bio_phys_codec.rs` of ballista-genomics (the codec of its distributed plans), so swapping
+the vendored API shape means editing those few functions, nothing more.
 
 ### What the patch does NOT do
 
@@ -281,7 +281,7 @@ to. `with_new_children()` recomputes `cache` deterministically from the `schema`
 child's partition count, so after decoding the codec recomputes it immediately and gets exactly
 what the vendored code would compute (including the correct `EmissionType`). Since DataFusion
 55, calling `with_new_children()` directly is deprecated: the codec calls
-`recompute_with_children` (`src/bio_phys_codec.rs`) -> `replace_children(...,
+`recompute_with_children` (`src/plan_props.rs`) -> `replace_children(...,
 ChildrenPropertiesMode::Recompute)`, which by default ends up in the vendored node's
 `with_new_children()`.
 

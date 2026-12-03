@@ -575,9 +575,14 @@ mod tests {
         }
     }
 
+    /// Held by every test that executes `IndexedProbeExec`: `index_builds_in_process` counts the
+    /// builds of the whole test process, and the tests of a binary run in parallel.
+    static EXECUTES_INDEXED_PROBE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Four tasks of one query in one process with index mode `local`: one index build.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn local_index_is_built_once_for_the_tasks_of_a_query() {
+        let _serial = EXECUTES_INDEXED_PROBE.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let indexed = parquet_dir(&tmp.path().join("b"), 2_000, 9);
         let parts: Vec<Vec<RecordBatch>> = (0..4).map(|p| vec![interval_batch(500, 20 + p)]).collect();
