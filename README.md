@@ -57,5 +57,8 @@ cargo --config /tmp/kernels-local.toml build
 
 ## Licence
 
-Apache License 2.0 (`LICENSE`). The vendored `coitrees` keeps its MIT licence
-(`vendor/coitrees/LICENSE`).
+Apache License 2.0 (`LICENSE`). The vendored crates keep their licences:
+`datafusion-bio-function-ranges` (BiodataGeeks Team) the Apache License 2.0
+(`vendor/datafusion-bio-function-ranges/LICENSE`), the `superintervals` bundled in it the MIT
+licence (`vendor/datafusion-bio-function-ranges/superintervals/LICENSE`), and `coitrees` the MIT
+licence (`vendor/coitrees/LICENSE`); their origin is in `vendor/PATCH.md`.

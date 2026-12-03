@@ -41,10 +41,10 @@ fn scanned_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for path in entries {
         let name = path.file_name().unwrap().to_string_lossy();
         if path.is_dir() {
-            if name != "target" && !name.starts_with('.') {
+            if name != "target" && (!name.starts_with('.') || dir.ends_with(".github")) {
                 scanned_files(&path, out);
             }
-        } else if path.extension().is_some_and(|e| e == "rs" || e == "md" || e == "toml") {
+        } else if path.extension().is_some_and(|e| e == "rs" || e == "md" || e == "toml" || e == "yml") {
             out.push(path);
         }
     }
@@ -63,7 +63,11 @@ fn patterns_catch_polish_and_working_note_references() {
 fn repository_has_no_polish_or_working_note_references() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let this = root.join("tests").join("english_only.rs");
-    let mut files = vec![root.join("README.md"), root.join("Cargo.toml")];
+    let mut files: Vec<PathBuf> = ["README.md", "Cargo.toml", "rust-toolchain.toml", ".gitignore", ".cargo/config.toml"]
+        .iter()
+        .map(|name| root.join(name))
+        .collect();
+    scanned_files(&root.join(".github"), &mut files);
     for dir in ["src", "tests", "vendor"] {
         scanned_files(&root.join(dir), &mut files);
     }
