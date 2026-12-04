@@ -1,20 +1,23 @@
-//! Streaming subtract: df1 minus df2, batch by batch, over a COITree of df2 per chromosome.
+//! Streaming subtract: df1 minus df2, batch by batch, over the union of df2's intervals per chromosome.
 //!
 //! polars-bio's subtract (`subtract.rs` of datafusion-bio-function-ranges) collects both inputs
 //! per chromosome and sweeps them sorted; that needs the whole df1 of a task in memory. Here df2 is
 //! the index (built once, `indexed_probe.rs`) and df1 is streamed: for every df1 interval the
-//! tree gives the df2 intervals overlapping it, sorted by start, and the uncovered fragments are
-//! cut with the kernel's arithmetic (`subtract.rs`, the emit phase):
+//! union intervals of df2 in its range (`index_file::SubtractIndex`, two binary searches) are
+//! walked in order and the uncovered fragments are cut with the kernel's arithmetic
+//! (`subtract.rs`, the emit phase):
 //!
 //! - `strict` (0-based, half-open `[s, e)`): df2 `[rs, re)` overlaps `[ls, le)` when
 //!   `rs < le && re > ls`; a fragment ends at `rs`, the cursor resumes at `re`;
 //! - weak (1-based, closed): overlap when `rs <= le && re >= ls`; a fragment ends at `rs - 1`,
 //!   the cursor resumes at `re + 1`.
 //!
-//! The trees store df2's raw bounds (`build_coitree_from_batches`) and are queried with the
-//! bounds narrowed by one under `strict` (as `interval_tree.rs` does), so the hits are exactly
-//! the overlapping intervals - including empty df2 intervals (`rs = re`), which split a df1
-//! interval at `rs` as in polars-bio, and overlapping df2 intervals. The tree is on `i32`; a df1
+//! The union is merged with the touching rule of `strict` (the same rule as the cursor's), and the
+//! range is read with the bounds narrowed by one under `strict` (as `interval_tree.rs` does), so
+//! the fragments are those of the previous per-row tree query + sort of df2's raw intervals -
+//! including empty df2 intervals (`rs = re`; weak `rs = re + 1`), which split a df1 interval as in
+//! polars-bio. A chromosome with an inverted df2 interval keeps that tree query (see
+//! `SubtractIndex`). Coordinates are `i32`; a df1
 //! coordinate outside `i32` or a null coordinate is a query error, and a row with a null
 //! chromosome gives no fragment. The df1 columns are read where they lie, as the kernels read
 //! them (`array_utils::get_join_col_arrays`): Utf8, Utf8View or LargeUtf8 chromosomes and `Int32`

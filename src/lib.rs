@@ -16,7 +16,7 @@
 //! - `index_file`         - the index file of index mode shared (Arrow IPC, mapped without a copy)
 //! - `index_lock`         - building an index once per host under a lock file
 //! - `index_registry`     - the per-process registry of the current query's indexes
-//! - `streaming_subtract` - subtract streamed over a COITree of df2
+//! - `streaming_subtract` - subtract streamed over the union of df2's intervals
 //! - `two_phase_merge`    - merge of equal parts in parallel, then one streaming pass
 //! - `result_sink`        - `ResultSinkExec`: result mode A (row count and checksum per partition)
 //! - `checksum`           - row-order-independent checksum of a result
