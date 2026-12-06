@@ -10,6 +10,9 @@ repository = "https://github.com/mkowalewski1282/genomics-interval-kernels"
 # Helpers of the unit tests (random interval batches, a Parquet directory), for the tests of the
 # crates that depend on this one.
 test-util = []
+# Result mode stream: the result transport over Arrow Flight (`flight_stream`) and the node that
+# sends a task's result (`result_stream`), the same code in both engines.
+flight = ["dep:arrow-flight", "dep:tonic", "dep:tokio-stream"]
 
 [dependencies]
 datafusion = "=55.2.0"
@@ -34,6 +37,12 @@ futures = "0.3"
 tracing = "0.1"
 # Checksum of a result: CRC-32 of the contig.
 crc32fast = "1.5"
+# Feature `flight` (the versions ballista-genomics uses: arrow 59 of DataFusion 55.2).
+# arrow-flight exact: a newer one requires a newer arrow and would move the arrow of every crate
+# that enables `flight` (the consumers lock arrow 59.3.2).
+arrow-flight = { version = "=59.3.2", optional = true }
+tonic = { version = "0.14", optional = true }
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
 
 [dev-dependencies]
 # Temporary directories in the unit tests.

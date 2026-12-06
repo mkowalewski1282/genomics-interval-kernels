@@ -25,6 +25,8 @@
 //! The vendored crates and their patches: `vendor/PATCH.md`.
 
 pub mod checksum;
+#[cfg(feature = "flight")]
+pub mod flight_stream;
 pub mod index_file;
 pub mod index_lock;
 pub mod index_registry;
@@ -33,6 +35,8 @@ pub mod join_config;
 pub mod plan;
 pub mod plan_props;
 pub mod result_sink;
+#[cfg(feature = "flight")]
+pub mod result_stream;
 pub mod session;
 pub mod streaming_subtract;
 pub mod two_phase_merge;

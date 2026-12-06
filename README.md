@@ -10,8 +10,9 @@ subtract, merge), shared by two distributed query engines:
 
 **The same code in both engines.** The index (COITrees), the planning of an operation (kernel
 templates, result schemas, the bio session), the probe kernels, the streaming subtract, the
-two-phase merge, and the row count and checksum of result mode A are all here. An engine
-provides the probe input, carries the parameters of a query and delivers the result, so a
+two-phase merge, the row count and checksum of result mode A, and the delivery of the result
+to the client over Arrow Flight (feature `flight`) are all here. An engine
+provides the probe input, carries the parameters of a query and runs its tasks, so a
 difference between the engines' measurements comes from the engines, not from the algorithms.
 
 ## Contents
@@ -27,6 +28,8 @@ difference between the engines' measurements comes from the engines, not from th
 | `two_phase_merge` | `PartialMergeExec` on every part, `FinalMergeExec` gluing the parts at their seams |
 | `result_sink` | `ResultSinkExec`: one row `{rows, checksum}` per partition (result mode A) |
 | `checksum` | a row-order-independent checksum of a result |
+| `flight_stream` (feature `flight`) | result mode stream: the sender (`send_stream`, one Arrow Flight `do_put` per partition of a task, HTTP/2 flow control), the receiver in Rust (`StreamReceiver`), the end marker of a complete stream, the client's endpoint and token |
+| `result_stream` (feature `flight`) | `ResultStreamExec`: at the top of a task's plan, sends the task's result batches (normalized columns) to the client's receiver and returns one row `{rows, checksum = null}` |
 
 The interval algorithms are those of
 [datafusion-bio-function-ranges](https://github.com/biodatageeks/datafusion-bio-functions)
