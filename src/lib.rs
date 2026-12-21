@@ -19,6 +19,9 @@
 //! - `streaming_subtract` - subtract streamed over the union of df2's intervals
 //! - `two_phase_merge`    - merge of equal parts in parallel, then one streaming pass
 //! - `result_sink`        - `ResultSinkExec`: result mode A (row count and checksum per partition)
+//! - `result_parquet`     - `ResultParquetExec`: result mode parquet (every partition's result to its own file)
+//! - `result_stream`      - `ResultStreamExec`: result mode stream (feature `flight`)
+//! - `flight_stream`      - the Arrow Flight transport of result mode stream (feature `flight`)
 //! - `checksum`           - row-order-independent checksum of a result
 //! - `test_util`          - helpers of the unit tests (feature `test-util`)
 //!

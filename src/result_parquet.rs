@@ -11,8 +11,20 @@
 //!
 //! The batches are encoded on the task's thread (as it computes them); the file is written
 //! through `tokio::fs`, off the threads that compute. A partition without result rows writes a
-//! file with the schema and no row groups. An existing file is an error, never overwritten: a
-//! retried task or two runs writing into one directory show up instead of mixing their rows.
+//! file with the schema and no row groups.
+//!
+//! Failures and retries: a partition that fails (an error of its input, of the writer, of the
+//! disk) or whose task is cancelled after its file was created removes that file instead of
+//! leaving one without its footer; only a killed process can still leave such a file. An
+//! attempt of a retried task has a file name of its own (Ballista's task id carries the attempt,
+//! sail-genomics numbers every task), so a retry does not meet the file of the failed attempt;
+//! two complete sets of files in one directory are detected by the caller, which gives every
+//! run an empty directory and compares the rows in the files with the rows the tasks report. An
+//! existing file is an error, never overwritten - a last guard against two writers.
+//!
+//! Reading the files back: the Arrow schema is kept in their metadata, so a reader gets the
+//! string type the engine wrote - `Utf8View` (Ballista) or `Utf8` (Sail); the Parquet types are
+//! the same (`BYTE_ARRAY`, `String`).
 //!
 //! The file settings (`result_writer_properties`) are the benchmark's, shared by both engines
 //! and matched by polars-bio's DataFusion writer: snappy, row groups of `RESULT_ROW_GROUP_ROWS`
@@ -78,6 +90,24 @@ pub fn part_file_name(task_id: Option<&str>, partition: usize) -> String {
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
         .collect();
     format!("part-{id}-{partition}.parquet")
+}
+
+/// Removes the file of a partition that did not complete it (an error or a cancelled task), so
+/// that no file without its footer stays in the directory; `done` keeps the file.
+struct Unfinished(Option<PathBuf>);
+
+impl Unfinished {
+    fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// See the module documentation.
@@ -203,6 +233,7 @@ impl ExecutionPlan for ResultParquetExec {
                 .map_err(|e| {
                     DataFusionError::Execution(format!("result parquet: cannot create {}: {e}", path.display()))
                 })?;
+            let unfinished = Unfinished(Some(path.clone()));
             let options = ArrowWriterOptions::new().with_properties(result_writer_properties());
             let mut writer = AsyncArrowWriter::try_new_with_options(file, Arc::clone(renamed.schema()), options)?;
             let mut rows = 0u64;
@@ -215,6 +246,7 @@ impl ExecutionPlan for ResultParquetExec {
             // The file is complete (footer written, flushed and shut down) before the task reports.
             writer.close().await?;
             bytes_written.add(tokio::fs::metadata(&path).await?.len() as usize);
+            unfinished.done();
             let rows: ArrayRef = Arc::new(UInt64Array::from(vec![rows]));
             let checksum: ArrayRef = Arc::new(UInt64Array::from(vec![None::<u64>]));
             Ok(RecordBatch::try_new(result_mode_schema(), vec![rows, checksum])?)
@@ -452,6 +484,99 @@ mod tests {
         let error = stream.try_collect::<Vec<_>>().await.unwrap_err().to_string();
         assert!(error.contains(&existing.display().to_string()), "{error}");
         assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+    }
+
+    /// An input of one partition that emits `batches`, then an execution error.
+    #[derive(Debug)]
+    struct FailingExec {
+        batches: Vec<RecordBatch>,
+        cache: Arc<datafusion::physical_plan::PlanProperties>,
+    }
+
+    impl FailingExec {
+        fn new(batches: Vec<RecordBatch>) -> Self {
+            use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
+            use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+            let schema = batches[0].schema();
+            let cache = Arc::new(datafusion::physical_plan::PlanProperties::new(
+                EquivalenceProperties::new(schema),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            ));
+            Self { batches, cache }
+        }
+    }
+
+    impl datafusion::physical_plan::DisplayAs for FailingExec {
+        fn fmt_as(&self, _t: datafusion::physical_plan::DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FailingExec")
+        }
+    }
+
+    impl ExecutionPlan for FailingExec {
+        fn name(&self) -> &str {
+            "FailingExec"
+        }
+
+        fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
+            &self.cache
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(
+                &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+            ) -> datafusion::common::Result<datafusion::common::tree_node::TreeNodeRecursion>,
+        ) -> datafusion::common::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<datafusion::execution::TaskContext>,
+        ) -> datafusion::common::Result<datafusion::execution::SendableRecordBatchStream> {
+            let mut items: Vec<datafusion::common::Result<RecordBatch>> =
+                self.batches.iter().cloned().map(Ok).collect();
+            items.push(Err(datafusion::common::DataFusionError::Execution("the input failed".into())));
+            Ok(Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                self.batches[0].schema(),
+                futures::stream::iter(items),
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_partition_leaves_no_file() {
+        // A task that fails after its file was created (a retried attempt in Ballista, a failed
+        // job) must not leave a file without its footer: the directory stays readable.
+        let dir = tempfile::tempdir().unwrap();
+        let op = DistOp::Subtract;
+        let input = op_input_with(op, false, &[&[(1, 3)]]);
+        let batches: Vec<RecordBatch> = collect(input, SessionContext::new().task_ctx()).await.unwrap();
+        let node = ResultParquetExec::try_new(
+            Arc::new(FailingExec::new(batches)),
+            op,
+            normalized_columns(op, &cols()),
+            dir.path().into(),
+        )
+        .unwrap();
+        let stream = node.execute(0, SessionContext::new().task_ctx()).unwrap();
+        let error = stream.try_collect::<Vec<_>>().await.unwrap_err().to_string();
+        assert!(error.contains("the input failed"), "{error}");
+        assert!(parquet_files(dir.path()).is_empty(), "{:?}", parquet_files(dir.path()));
     }
 
     #[test]
