@@ -34,6 +34,7 @@ pub mod indexed_probe;
 pub mod join_config;
 pub mod plan;
 pub mod plan_props;
+pub mod result_parquet;
 pub mod result_sink;
 #[cfg(feature = "flight")]
 pub mod result_stream;
