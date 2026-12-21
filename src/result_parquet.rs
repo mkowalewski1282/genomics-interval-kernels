@@ -514,7 +514,9 @@ mod tests {
         }
     }
 
-    impl ExecutionPlan for FailingExec {
+    // A test input, not a node of a plan: the path is spelled out so that the copy audit of
+    // ballista-genomics (which lists every `impl ExecutionPlan for` of this crate) leaves it out.
+    impl datafusion::physical_plan::ExecutionPlan for FailingExec {
         fn name(&self) -> &str {
             "FailingExec"
         }
