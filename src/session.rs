@@ -73,7 +73,8 @@ pub async fn register_source(session: &SessionContext, t: &TableRef) -> Result<(
     }
 }
 
-fn is_parquet_source(path: &Path) -> bool {
+/// Whether `register_source` reads `path` as Parquet: a `*.parquet` file or a directory with one.
+pub fn is_parquet_source(path: &Path) -> bool {
     let is_parquet = |p: &Path| p.extension().is_some_and(|ext| ext == "parquet");
     if path.is_dir() {
         std::fs::read_dir(path)

@@ -34,7 +34,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
 use datafusion::datasource::physical_plan::{
@@ -320,7 +320,11 @@ pub(crate) fn row_range_source(scan: &Arc<dyn ExecutionPlan>) -> Option<(&FileSc
 /// is not a scan of row ranges (`row_range_scan` over Parquet files).
 pub fn single_partition_scans(scan: &Arc<dyn ExecutionPlan>) -> Option<Result<Vec<Arc<dyn ExecutionPlan>>>> {
     let (config, source) = row_range_source(scan)?;
-    let parts = config.file_groups.iter().zip(source.rows_per_partition());
+    let (groups, planned) = (&config.file_groups, source.rows_per_partition());
+    if groups.len() != planned.len() {
+        return Some(internal_err!("a scan of {} planned parts has {} file groups", planned.len(), groups.len()));
+    }
+    let parts = groups.iter().zip(planned);
     Some(
         parts
             .map(|(group, &rows)| {
@@ -424,6 +428,24 @@ mod tests {
         // Two scans: no single number of rows.
         let two = datafusion::physical_plan::union::UnionExec::try_new(vec![Arc::clone(&above), above]).unwrap();
         assert_eq!(planned_rows(&two), None);
+    }
+
+    /// A scan whose file groups were changed after the split (an optimizer, an engine narrowing a
+    /// task) no longer agrees with the planned rows; splitting it must not drop the surplus group.
+    #[tokio::test]
+    async fn a_scan_with_other_groups_than_planned_is_not_split() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = crate::test_util::parquet_dir(&tmp.path().join("a"), 400, 1);
+        let scan = row_range_scan(&TableRef::new("a", &dir), 2, None).await.unwrap();
+        let (config, _) = row_range_source(&scan).unwrap();
+        let mut groups = config.file_groups.clone();
+        groups.push(groups[0].clone());
+        for groups in [groups.clone(), groups[..1].to_vec()] {
+            let config = FileScanConfigBuilder::from(config.clone()).with_file_groups(groups).build();
+            let changed: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
+            let err = single_partition_scans(&changed).unwrap().unwrap_err().to_string();
+            assert!(err.contains("2 planned parts"), "{err}");
+        }
     }
 
     #[test]
