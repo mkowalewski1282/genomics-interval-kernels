@@ -1,19 +1,24 @@
 # genomics-interval-kernels
 
 Engine-independent code of the genomic interval operations (overlap, nearest, coverage,
-subtract, merge), shared by two distributed query engines:
+subtract, merge), shared by three distributed query engines:
 
 - [ballista-genomics](https://github.com/mkowalewski1282/ballista-genomics) - the operations
   on Apache Ballista, as nodes of its distributed plans;
+- [datafusion-distributed-genomics](https://github.com/mkowalewski1282/datafusion-distributed-genomics) -
+  the operations on datafusion-distributed, as nodes of its distributed plans;
 - [sail-genomics](https://github.com/mkowalewski1282/sail-genomics) - the operations on Sail,
   through `mapInArrow` and a native Python module built on this crate.
 
-**The same code in both engines.** The index (COITrees), the planning of an operation (kernel
+**The same code in every engine.** The index (COITrees), the planning of an operation (kernel
 templates, result schemas, the bio session), the probe kernels, the streaming subtract, the
 two-phase merge, the row count and checksum of result mode A, and the delivery of the result
 to the client over Arrow Flight (feature `flight`) or into Parquet files are all here. An engine
 provides the probe input, carries the parameters of a query and runs its tasks, so a
 difference between the engines' measurements comes from the engines, not from the algorithms.
+The engines whose tasks are DataFusion plans (Ballista, datafusion-distributed) also share the
+layer around the kernels (feature `distributed`): the options of a query, the table functions,
+the equal split of the probe input, the codecs and the parts of the benchmark client.
 
 ## Contents
 
@@ -31,6 +36,18 @@ difference between the engines' measurements comes from the engines, not from th
 | `flight_stream` (feature `flight`) | result mode stream: the sender (`send_stream`, one Arrow Flight `do_put` per partition of a task, HTTP/2 flow control), the receiver in Rust (`StreamReceiver`), the end marker of a complete stream, the client's endpoint and token |
 | `result_stream` (feature `flight`) | `ResultStreamExec`: at the top of a task's plan, sends the task's result batches (normalized columns) to the client's receiver and returns one row `{rows, checksum = null}` |
 | `result_parquet` | `ResultParquetExec` (result mode `parquet`): at the top of a task's plan, writes every partition's result (normalized columns) to its own file `<dir>/part-<task id>-<partition>.parquet` with the benchmark's writer settings (`result_writer_properties`: snappy, row groups of 1,048,576 rows, dictionary encoding, DataFusion's page defaults), closes it, then returns one row `{rows, checksum = null}`; a failed or cancelled partition removes its file; an existing file is an error; the Arrow schema stays in the file's metadata (a reader gets `Utf8View` from Ballista, `Utf8` from Sail; the Parquet types are the same) |
+| `distributed` (feature `distributed`) | the layer of the engines built on DataFusion plans, below |
+
+`distributed` (it does not depend on an engine either; `tests/no_engine_deps.rs`):
+
+| Module | What |
+|---|---|
+| `dist_options`, `dist_payload` | `DistOptions` (result mode and index options of a query, from `BIO_INDEX_MODE`, `BIO_OVERLAP_INDEX_SIDE`, `BIO_INDEX_DIR`), `DistQuery` and their encoding |
+| `dist_udtf`, `dist_provider` | the SQL table functions `dist_overlap(...)` etc. and the `TableProvider` that plans the operation with `plan_operation` and puts the node of the result mode on top |
+| `row_range` | the probe input split into equal row ranges (whole files when they are already equal), read by a Parquet scan that keeps the split |
+| `physical_codec`, `bio_phys_codec` | the codecs of `IntervalJoinExec` and of the nodes of this crate; `new(inner)` takes the engine's own codec for every other node |
+| `config` | `BIO_TARGET_PARTITIONS`: the number of partitions of every session |
+| `bench`, `scenario`, `cli` | the benchmark clients: the scenario as SQL in the normalized schema, the report and its JSON line, the summary rows added up, strict flags |
 
 The interval algorithms are those of
 [datafusion-bio-function-ranges](https://github.com/biodatageeks/datafusion-bio-functions)
@@ -45,7 +62,8 @@ which selects the AVX variant of COITree, as in the polars-bio wheel (`COITREE_V
 engines commit the same flags, so both run the same variant.
 
 ```bash
-cargo test --locked
+cargo test --locked                  # the kernels alone
+cargo test --locked --all-features   # with the Flight transport and the layer `distributed`
 ```
 
 The engines depend on this repository through git with a pinned `rev`. To build an engine

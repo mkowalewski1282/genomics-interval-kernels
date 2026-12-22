@@ -43,5 +43,10 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+      # The optional parts: the Flight transport (`flight`) and the layer of the engines built on
+      # DataFusion plans (`distributed`).
+      - name: Tests (all features)
+        run: cargo test --locked --all-features
+
       - name: Disk usage
         run: df -h / && du -sh target
