@@ -171,6 +171,10 @@ pub enum ResultMode {
     /// The result is streamed to the client while it is computed; every partition returns one
     /// row with its row count.
     Stream,
+    /// Every partition of the last stage writes its part of the result to its own Parquet file
+    /// (`result_parquet`) and returns one row with its row count. Kept last: the position of a
+    /// mode is its tag in encoded query options.
+    Parquet,
 }
 
 impl ResultMode {
@@ -180,6 +184,7 @@ impl ResultMode {
             ResultMode::Count => "count",
             ResultMode::Checksum => "checksum",
             ResultMode::Stream => "stream",
+            ResultMode::Parquet => "parquet",
         }
     }
 
@@ -189,7 +194,7 @@ impl ResultMode {
     }
 
     /// The query returns one summary row `{rows, checksum}` per partition of the last stage
-    /// instead of the result: mode A and mode `stream`.
+    /// instead of the result: mode A, mode `stream` and mode `parquet`.
     pub fn returns_summary(self) -> bool {
         self != ResultMode::Full
     }

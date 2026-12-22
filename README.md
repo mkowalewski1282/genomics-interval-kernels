@@ -11,7 +11,7 @@ subtract, merge), shared by two distributed query engines:
 **The same code in both engines.** The index (COITrees), the planning of an operation (kernel
 templates, result schemas, the bio session), the probe kernels, the streaming subtract, the
 two-phase merge, the row count and checksum of result mode A, and the delivery of the result
-to the client over Arrow Flight (feature `flight`) are all here. An engine
+to the client over Arrow Flight (feature `flight`) or into Parquet files are all here. An engine
 provides the probe input, carries the parameters of a query and runs its tasks, so a
 difference between the engines' measurements comes from the engines, not from the algorithms.
 
@@ -30,6 +30,7 @@ difference between the engines' measurements comes from the engines, not from th
 | `checksum` | a row-order-independent checksum of a result |
 | `flight_stream` (feature `flight`) | result mode stream: the sender (`send_stream`, one Arrow Flight `do_put` per partition of a task, HTTP/2 flow control), the receiver in Rust (`StreamReceiver`), the end marker of a complete stream, the client's endpoint and token |
 | `result_stream` (feature `flight`) | `ResultStreamExec`: at the top of a task's plan, sends the task's result batches (normalized columns) to the client's receiver and returns one row `{rows, checksum = null}` |
+| `result_parquet` | `ResultParquetExec` (result mode `parquet`): at the top of a task's plan, writes every partition's result (normalized columns) to its own file `<dir>/part-<task id>-<partition>.parquet` with the benchmark's writer settings (`result_writer_properties`: snappy, row groups of 1,048,576 rows, dictionary encoding, DataFusion's page defaults), closes it, then returns one row `{rows, checksum = null}`; a failed or cancelled partition removes its file; an existing file is an error; the Arrow schema stays in the file's metadata (a reader gets `Utf8View` from Ballista, `Utf8` from Sail; the Parquet types are the same) |
 
 The interval algorithms are those of
 [datafusion-bio-function-ranges](https://github.com/biodatageeks/datafusion-bio-functions)
