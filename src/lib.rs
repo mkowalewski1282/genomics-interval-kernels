@@ -17,6 +17,7 @@
 //! - `index_lock`         - building an index once per host under a lock file
 //! - `index_registry`     - the per-process registry of the current query's indexes
 //! - `streaming_subtract` - subtract streamed over the union of df2's intervals
+//! - `task_label`         - the label of a task in the names of its files and streams
 //! - `two_phase_merge`    - merge of equal parts in parallel, then one streaming pass
 //! - `result_sink`        - `ResultSinkExec`: result mode A (row count and checksum per partition)
 //! - `result_parquet`     - `ResultParquetExec`: result mode parquet (every partition's result to its own file)
@@ -47,6 +48,7 @@ pub mod result_sink;
 pub mod result_stream;
 pub mod session;
 pub mod streaming_subtract;
+pub mod task_label;
 pub mod two_phase_merge;
 pub mod types;
 

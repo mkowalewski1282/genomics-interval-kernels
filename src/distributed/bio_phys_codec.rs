@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
@@ -47,7 +47,7 @@ use crate::distributed::dist_options::StreamEndpoint;
 use crate::result_sink::{NormalizedColumns, ResultSinkExec};
 use crate::result_parquet::ResultParquetExec;
 use crate::result_stream::ResultStreamExec;
-use crate::distributed::row_range::{with_row_range, FileRowRange, RowRangeParquetSource};
+use crate::distributed::row_range::{row_range_source, with_row_range, FileRowRange, RowRangeParquetSource};
 
 pub const BIO_PHYS_MAGIC: u32 = 0xD157_0003;
 
@@ -120,15 +120,6 @@ fn decode_two_phase_merge(
 /// plain `ParquetSource` (serialized by `datafusion-proto` itself, so every reader option is
 /// kept), followed by the planned rows per partition and, for every file in group order, its
 /// row range (`PartitionedFile` extensions are not serialized by `datafusion-proto`).
-fn row_range_scan_parts(node: &Arc<dyn ExecutionPlan>) -> Option<(&FileScanConfig, &RowRangeParquetSource)> {
-    let config = node
-        .downcast_ref::<DataSourceExec>()?
-        .data_source()
-        .downcast_ref::<FileScanConfig>()?;
-    let source = config.file_source().downcast_ref::<RowRangeParquetSource>()?;
-    Some((config, source))
-}
-
 fn encode_row_range_scan(
     config: &FileScanConfig,
     source: &RowRangeParquetSource,
@@ -403,6 +394,10 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
             return Ok(());
         }
         if let Some(m) = node.downcast_ref::<FinalMergeExec>() {
+            // Set only where the node is executed; there is no place for it in the encoding.
+            if let Some(rows) = m.expected_rows {
+                return internal_err!("FinalMergeExec with expected_rows={rows} cannot be sent to another process");
+            }
             encode_two_phase_merge(TAG_FINAL_MERGE, &m.columns, m.min_dist, m.strict, buf);
             return Ok(());
         }
@@ -421,7 +416,7 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
             encode_result_parquet(parquet, buf);
             return Ok(());
         }
-        if let Some((config, source)) = row_range_scan_parts(&node) {
+        if let Some((config, source)) = row_range_source(&node) {
             return encode_row_range_scan(config, source, buf);
         }
         self.inner.try_encode(node, buf, proto_converter)
@@ -486,6 +481,25 @@ mod tests {
             assert_eq!(buf, b"engine");
             Ok(Arc::new(EmptyExec::new(Arc::new(Schema::empty()))))
         }
+    }
+
+    /// The expected rows of merge are set in the coordinator, where the node stays; encoding the
+    /// node would drop them without a word.
+    #[test]
+    fn final_merge_with_expected_rows_is_not_encoded() {
+        let cols = Cols("contig".into(), "pos_start".into(), "pos_end".into());
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(crate::two_phase_merge::merge_schema(&cols)));
+        let merge = |rows| {
+            let merge = FinalMergeExec::try_new(Arc::clone(&input), cols.clone(), 0, true).unwrap();
+            Arc::new(merge.with_expected_rows(rows)) as Arc<dyn ExecutionPlan>
+        };
+        let encode = |node| {
+            let mut buf = Vec::new();
+            BioRangesPhysicalCodec::default().try_encode(node, &mut buf, &DefaultPhysicalProtoConverter {})
+        };
+        assert!(encode(merge(None)).is_ok());
+        let err = encode(merge(Some(7))).unwrap_err().to_string();
+        assert!(err.contains("expected_rows"), "{err}");
     }
 
     /// A node of no operation goes through both codecs to the one the engine gave.

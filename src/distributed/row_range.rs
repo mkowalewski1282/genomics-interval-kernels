@@ -309,6 +309,49 @@ pub async fn row_range_scan(
     Ok(DataSourceExec::from_data_source(config))
 }
 
+/// The scan of row ranges `scan` is, if it is one: its configuration and its source.
+pub(crate) fn row_range_source(scan: &Arc<dyn ExecutionPlan>) -> Option<(&FileScanConfig, &RowRangeParquetSource)> {
+    let config = scan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<FileScanConfig>()?;
+    Some((config, config.file_source().downcast_ref::<RowRangeParquetSource>()?))
+}
+
+/// The scan of N parts as N scans of one part each, in the order of the parts, for an engine that
+/// sends every task its own scan (Ballista narrows the scan of a task itself). `None` when `scan`
+/// is not a scan of row ranges (`row_range_scan` over Parquet files).
+pub fn single_partition_scans(scan: &Arc<dyn ExecutionPlan>) -> Option<Result<Vec<Arc<dyn ExecutionPlan>>>> {
+    let (config, source) = row_range_source(scan)?;
+    let parts = config.file_groups.iter().zip(source.rows_per_partition());
+    Some(
+        parts
+            .map(|(group, &rows)| {
+                let source = RowRangeParquetSource::try_new(Arc::clone(source.inner()), vec![rows])?;
+                let config = FileScanConfigBuilder::from(config.clone())
+                    .with_source(Arc::new(source))
+                    .with_file_groups(vec![group.clone()])
+                    .build();
+                Ok(DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>)
+            })
+            .collect(),
+    )
+}
+
+/// The rows the only scan of row ranges in `plan` reads (from the Parquet footers, read when the
+/// scan was planned); `None` without such a scan or with more than one.
+pub fn planned_rows(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
+    let mut scans = Vec::new();
+    let mut nodes = vec![plan];
+    while let Some(node) = nodes.pop() {
+        if let Some((_, source)) = row_range_source(node) {
+            scans.push(source.rows_per_partition().iter().sum());
+        }
+        nodes.extend(node.children());
+    }
+    match scans[..] {
+        [rows] => Some(rows),
+        _ => None,
+    }
+}
+
 /// The probe input of these engines for the shared planning (`plan_operation`): the probe table read
 /// in `partitions` equal row ranges (`row_range_scan`), one per task.
 #[derive(Debug, Clone, Copy)]
@@ -336,6 +379,51 @@ mod tests {
 
     fn group_sizes(groups: &[Vec<RowSegment>]) -> Vec<u64> {
         groups.iter().map(|g| g.iter().map(|s| s.rows).sum()).collect()
+    }
+
+    /// An engine that sends every task its own scan: the scan of N parts as N scans of one part.
+    #[tokio::test]
+    async fn single_partition_scans_cover_the_input_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 4 files of 1000 rows in 3 parts: the ranges end in the middle of files.
+        let dir = crate::test_util::parquet_dir(&tmp.path().join("a"), 4_000, 1);
+        let table = TableRef::new("a", &dir);
+        let scan = row_range_scan(&table, 3, None).await.unwrap();
+        let ctx = datafusion::prelude::SessionContext::new();
+        let rows = |plan: Arc<dyn ExecutionPlan>| {
+            let ctx = ctx.task_ctx();
+            async move {
+                let batches = datafusion::physical_plan::collect(plan, ctx).await.unwrap();
+                let text = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();
+                let mut lines: Vec<String> = text.lines().filter(|l| l.contains("chr")).map(String::from).collect();
+                lines.sort();
+                lines
+            }
+        };
+        let scans = single_partition_scans(&scan).unwrap().unwrap();
+        assert_eq!(scans.len(), 3);
+        let mut together = Vec::new();
+        for (part, one) in scans.iter().enumerate() {
+            assert_eq!(one.properties().partitioning.partition_count(), 1);
+            assert_eq!(one.schema(), scan.schema());
+            let read = rows(Arc::clone(one)).await;
+            assert_eq!(planned_rows(one), Some(read.len() as u64), "part {part}");
+            assert!((1_333..=1_334).contains(&read.len()), "part {part}: {} rows", read.len());
+            together.extend(read);
+        }
+        together.sort();
+        assert_eq!(together.len(), 4_000);
+        assert_eq!(together, rows(Arc::clone(&scan)).await);
+        assert_eq!(planned_rows(&scan), Some(4_000));
+
+        // Under another node the rows are found, but the node is not a scan to split.
+        let above: Arc<dyn ExecutionPlan> =
+            Arc::new(datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec::new(scan));
+        assert_eq!(planned_rows(&above), Some(4_000));
+        assert!(single_partition_scans(&above).is_none());
+        // Two scans: no single number of rows.
+        let two = datafusion::physical_plan::union::UnionExec::try_new(vec![Arc::clone(&above), above]).unwrap();
+        assert_eq!(planned_rows(&two), None);
     }
 
     #[test]

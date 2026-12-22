@@ -30,7 +30,8 @@ the equal split of the probe input, the codecs and the parts of the benchmark cl
 | `indexed_probe` | `IndexedProbeExec`: overlap, nearest, coverage and subtract in one stage with an index built once (`index_builds_in_process` counts the builds) |
 | `index_file`, `index_lock`, `index_registry` | the index in a file mapped without a copy (index mode shared), built once per host under a lock file; the per-process registry of the current query's indexes |
 | `streaming_subtract` | subtract streamed over the union of the indexed side's intervals (sorted, merged with the touching rule of `strict`; a range lookup per probe row, no per-row tree query or sort; a chromosome with inverted df2 intervals keeps the tree of its raw intervals, as before) |
-| `two_phase_merge` | `PartialMergeExec` on every part, `FinalMergeExec` gluing the parts at their seams |
+| `two_phase_merge` | `PartialMergeExec` on every part, `FinalMergeExec` gluing the parts at their seams; with `expected_rows` it fails when the partial results do not count every input row |
+| `task_label` | `TaskLabel`: the label of a task for an engine that does not set `TaskContext::task_id` (the names of result files and streams) |
 | `result_sink` | `ResultSinkExec`: one row `{rows, checksum}` per partition (result mode A) |
 | `checksum` | a row-order-independent checksum of a result |
 | `flight_stream` (feature `flight`) | result mode stream: the sender (`send_stream`, one Arrow Flight `do_put` per partition of a task, HTTP/2 flow control), the receiver in Rust (`StreamReceiver`), the end marker of a complete stream, the client's endpoint and token |
@@ -44,7 +45,7 @@ the equal split of the probe input, the codecs and the parts of the benchmark cl
 |---|---|
 | `dist_options`, `dist_payload` | `DistOptions` (result mode and index options of a query, from `BIO_INDEX_MODE`, `BIO_OVERLAP_INDEX_SIDE`, `BIO_INDEX_DIR`), `DistQuery` and their encoding |
 | `dist_udtf`, `dist_provider` | the SQL table functions `dist_overlap(...)` etc. and the `TableProvider` that plans the operation with `plan_operation` and puts the node of the result mode on top |
-| `row_range` | the probe input split into equal row ranges (whole files when they are already equal), read by a Parquet scan that keeps the split |
+| `row_range` | the probe input split into equal row ranges (whole files when they are already equal), read by a Parquet scan that keeps the split; the same scan as one scan per part (`single_partition_scans`) |
 | `physical_codec`, `bio_phys_codec` | the codecs of `IntervalJoinExec` and of the nodes of this crate; `new(inner)` takes the engine's own codec for every other node |
 | `config` | `BIO_TARGET_PARTITIONS`: the number of partitions of every session |
 | `bench`, `scenario`, `cli` | the benchmark clients: the scenario as SQL in the normalized schema, the report and its JSON line, the summary rows added up, strict flags |

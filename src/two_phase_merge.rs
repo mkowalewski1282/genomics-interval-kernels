@@ -11,6 +11,12 @@
 //! end + min_dist`, `<=` when not strict) - and adds up their `n_intervals`. For `min_dist >= 0`
 //! (the engines reject a negative one) gluing merged parts equals merging the whole input in one pass.
 //! The partial results (not the input) are the only data exchanged.
+//!
+//! Every input row is counted in the `n_intervals` of exactly one partial interval, so the final
+//! node can tell that partial results are missing: with `expected_rows` (the rows of the input,
+//! known from the Parquet footers) a different sum of `n_intervals` is an error. An engine that may
+//! end the stream of a failed task without an error needs this - the summary row of the result is
+//! computed above the final node and says nothing about the tasks of the first phase.
 
 use std::fmt;
 use std::sync::Arc;
@@ -19,7 +25,7 @@ use datafusion::arrow::array::{AsArray, Int64Builder, RecordBatch, StringBuilder
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::common::{DataFusionError, Result, exec_err, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
@@ -98,6 +104,8 @@ pub struct FinalMergeExec {
     pub columns: Cols,
     pub min_dist: i64,
     pub strict: bool,
+    /// The rows of the input of the first phase; `None` - not checked.
+    pub expected_rows: Option<u64>,
     cache: Arc<PlanProperties>,
 }
 
@@ -113,12 +121,19 @@ impl FinalMergeExec {
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
-        Ok(Self { input, columns, min_dist, strict, cache })
+        Ok(Self { input, columns, min_dist, strict, expected_rows: None, cache })
+    }
+
+    /// The node fails when the partial results do not hold exactly `rows` input rows.
+    pub fn with_expected_rows(self, rows: Option<u64>) -> Self {
+        Self { expected_rows: rows, ..self }
     }
 }
 
 macro_rules! merge_node_common {
-    ($name:literal) => {
+    // `$keep`: what a node rebuilt with other children takes over from the old one besides the
+    // arguments of `try_new`.
+    ($name:literal, $keep:expr) => {
         fn name(&self) -> &str {
             $name
         }
@@ -146,7 +161,9 @@ macro_rules! merge_node_common {
             if children.len() != 1 {
                 return internal_err!("{}: expected one child", $name);
             }
-            Ok(Arc::new(Self::try_new(children.swap_remove(0), self.columns.clone(), self.min_dist, self.strict)?))
+            let node = Self::try_new(children.swap_remove(0), self.columns.clone(), self.min_dist, self.strict)?;
+            let keep: fn(&Self, Self) -> Self = $keep;
+            Ok(Arc::new(keep(&self, node)))
         }
 
         fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
@@ -168,7 +185,7 @@ impl DisplayAs for PartialMergeExec {
 }
 
 impl ExecutionPlan for PartialMergeExec {
-    merge_node_common!("PartialMergeExec");
+    merge_node_common!("PartialMergeExec", |_, node| node);
 
     fn maintains_input_order(&self) -> Vec<bool> {
         vec![false]
@@ -196,12 +213,16 @@ impl fmt::Debug for FinalMergeExec {
 
 impl DisplayAs for FinalMergeExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "FinalMergeExec: min_dist={}, strict={}", self.min_dist, self.strict)
+        write!(f, "FinalMergeExec: min_dist={}, strict={}", self.min_dist, self.strict)?;
+        match self.expected_rows {
+            Some(rows) => write!(f, ", expected_rows={rows}"),
+            None => Ok(()),
+        }
     }
 }
 
 impl ExecutionPlan for FinalMergeExec {
-    merge_node_common!("FinalMergeExec");
+    merge_node_common!("FinalMergeExec", |old, node| node.with_expected_rows(old.expected_rows));
 
     fn input_distribution_requirements(&self) -> InputDistributionRequirements {
         InputDistributionRequirements::new(vec![Distribution::SinglePartition])
@@ -219,7 +240,14 @@ impl ExecutionPlan for FinalMergeExec {
         if partition != 0 {
             return internal_err!("FinalMergeExec has one partition, got {partition}");
         }
-        let state = Glue { min_dist: self.min_dist, strict: self.strict, current: None, schema: self.schema() };
+        let state = Glue {
+            min_dist: self.min_dist,
+            strict: self.strict,
+            current: None,
+            schema: self.schema(),
+            rows: 0,
+            expected_rows: self.expected_rows,
+        };
         let input = self.input.execute(0, context)?;
         let stream = futures::stream::unfold((input, state, false), |(mut input, mut state, done)| async move {
             if done {
@@ -254,6 +282,9 @@ struct Glue {
     strict: bool,
     current: Option<Current>,
     schema: SchemaRef,
+    /// The input rows counted in the partial results so far.
+    rows: i64,
+    expected_rows: Option<u64>,
 }
 
 impl Glue {
@@ -268,6 +299,7 @@ impl Glue {
         let mut out = Output::default();
         for i in 0..batch.num_rows() {
             let (contig, start, end, count) = (contigs.value(i), starts.value(i), ends.value(i), counts.value(i));
+            self.rows += count;
             match &mut self.current {
                 Some((c, _, cur_end, n)) if c == contig && {
                     let boundary = cur_end.saturating_add(self.min_dist);
@@ -286,7 +318,14 @@ impl Glue {
         out.batch(&self.schema)
     }
 
+    /// The last interval, once the partial results are complete.
     fn finish(&mut self) -> Result<RecordBatch> {
+        if let Some(expected) = self.expected_rows.filter(|&expected| expected != self.rows as u64) {
+            return exec_err!(
+                "merge: the partial results hold {} of {expected} input rows (a task of the first phase ended early)",
+                self.rows
+            );
+        }
         let mut out = Output::default();
         if let Some(done) = self.current.take() {
             out.push(done);
@@ -328,7 +367,7 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{AsArray, Int64Array, StringArray};
+    use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, StringArray};
     use datafusion::arrow::datatypes::Int64Type;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::source::DataSourceExec;
@@ -431,6 +470,76 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Random rows in `partitions` parts: duplicates, inverted intervals and null chromosomes.
+    fn random_parts(rows: usize, partitions: usize, seed: u64) -> Arc<dyn ExecutionPlan> {
+        let mut state = seed;
+        let mut next = |bound: u64| crate::test_util::next(&mut state, bound) as i64;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("contig", DataType::Utf8, true),
+            Field::new("pos_start", DataType::Int64, false),
+            Field::new("pos_end", DataType::Int64, false),
+        ]));
+        let mut parts = Vec::new();
+        for part in 0..partitions {
+            let n = rows * (part + 1) / partitions - rows * part / partitions;
+            let (mut contigs, mut starts, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..n {
+                contigs.push([Some("chr1"), Some("chr2"), Some("chr10"), None][next(4) as usize]);
+                // Few distinct starts: many duplicates; one interval in five is inverted.
+                let start = next(200);
+                starts.push(start);
+                ends.push(if next(5) == 0 { start - next(20) } else { start + next(15) });
+            }
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(StringArray::from(contigs)),
+                Arc::new(Int64Array::from(starts)),
+                Arc::new(Int64Array::from(ends)),
+            ];
+            parts.push(vec![RecordBatch::try_new(Arc::clone(&schema), columns).unwrap()]);
+        }
+        DataSourceExec::from_data_source(MemorySourceConfig::try_new(&parts, schema, None).unwrap())
+    }
+
+    async fn merged_rows(plan: Arc<dyn ExecutionPlan>) -> Result<i64> {
+        let batches: Vec<RecordBatch> =
+            plan.execute(0, SessionContext::new().task_ctx())?.try_collect().await?;
+        Ok(batches.iter().flat_map(|b| b.column(3).as_primitive::<Int64Type>().values().to_vec()).sum())
+    }
+
+    /// Every input row is counted in exactly one merged interval, so the sum of `n_intervals` is
+    /// the number of input rows - what `expected_rows` compares.
+    #[tokio::test]
+    async fn n_intervals_add_up_to_the_input_rows() {
+        for (seed, strict) in [(1, true), (2, false), (3, true)] {
+            for (rows, partitions) in [(1_000, 4), (3, 4), (0, 2)] {
+                let plan = two_phase_merge(random_parts(rows, partitions, seed), cols(), 0, strict).unwrap();
+                assert_eq!(merged_rows(plan).await.unwrap(), rows as i64, "{rows} rows in {partitions} parts");
+            }
+        }
+    }
+
+    fn expecting(rows: Option<u64>) -> Arc<dyn ExecutionPlan> {
+        let plan = two_phase_merge(random_parts(1_000, 4, 5), cols(), 0, true).unwrap();
+        let merge = plan.downcast_ref::<FinalMergeExec>().unwrap();
+        let merge = FinalMergeExec::try_new(Arc::clone(&merge.input), cols(), 0, true).unwrap();
+        Arc::new(merge.with_expected_rows(rows))
+    }
+
+    #[tokio::test]
+    async fn missing_partial_rows_are_an_error() {
+        assert_eq!(merged_rows(expecting(None)).await.unwrap(), 1_000);
+        assert_eq!(merged_rows(expecting(Some(1_000))).await.unwrap(), 1_000);
+        // One row more than the partial results hold: a task of the first phase ended early.
+        let err = merged_rows(expecting(Some(1_001))).await.unwrap_err().to_string();
+        assert!(err.contains("ended early") && err.contains("1000") && err.contains("1001"), "{err}");
+        // The optimizer and the engines rebuild the node with new children.
+        let plan = expecting(Some(1_001));
+        let children = plan.children().into_iter().map(Arc::clone).collect();
+        let rebuilt = Arc::clone(&plan).with_new_children(children).unwrap();
+        assert_eq!(rebuilt.downcast_ref::<FinalMergeExec>().unwrap().expected_rows, Some(1_001));
+        assert!(merged_rows(rebuilt).await.is_err());
     }
 
     #[tokio::test]

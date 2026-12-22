@@ -332,9 +332,9 @@ mod tests {
     #[tokio::test]
     async fn an_error_among_the_summary_rows_is_an_error() {
         let batches =
-            vec![Ok(summary_batch(&[5], &[None])), Err(DataFusionError::Execution("task 1 failed".into()))];
+            vec![Ok(summary_batch(&[5], &[None])), Err(DataFusionError::Execution("a task failed".into()))];
         let err = add_up_summary_rows(stream(batches), Instant::now()).await.unwrap_err();
-        assert!(err.to_string().contains("task 1 failed"), "{err}");
+        assert!(err.to_string().contains("a task failed"), "{err}");
     }
 
     fn report(result_mode: &'static str) -> Report {
