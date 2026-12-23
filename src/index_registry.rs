@@ -43,7 +43,23 @@ struct State {
     entries: HashMap<IndexKind, Arc<OnceCell<Arc<IndexData>>>>,
 }
 
+impl State {
+    /// Makes `query_id` the current query: the entries of another one are dropped.
+    fn enter(&mut self, query_id: u128) {
+        if self.query_id != Some(query_id) {
+            self.query_id = Some(query_id);
+            self.entries.clear();
+        }
+    }
+}
+
 impl IndexRegistry {
+    /// Lets go of the index of the previous query before a task of `query_id` gets its own (index
+    /// mode `broadcast` receives it before it asks for the entry).
+    pub fn enter(&self, query_id: u128) {
+        self.state.lock().unwrap().enter(query_id);
+    }
+
     /// The index for `key`, made by `init` in the first task that asks for it; the second
     /// element is true in that task.
     pub async fn get_or_init<F, Fut>(&self, key: IndexKey, _index_dir: &Path, init: F) -> Result<(Arc<IndexData>, bool)>
@@ -53,10 +69,7 @@ impl IndexRegistry {
     {
         let cell = {
             let mut state = self.state.lock().unwrap();
-            if state.query_id != Some(key.query_id) {
-                state.query_id = Some(key.query_id);
-                state.entries.clear();
-            }
+            state.enter(key.query_id);
             Arc::clone(state.entries.entry(key.kind).or_default())
         };
         let initialized_here = AtomicBool::new(false);

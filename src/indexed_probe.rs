@@ -64,7 +64,7 @@ use crate::index_build::{index_chunk_schema, open_index_stream, receive_index};
 use crate::index_file::{IndexData, IndexKind, SubtractIndex, open_index_file, write_index_file};
 use crate::streaming_subtract::subtract_stream;
 use crate::index_lock::{BuildOutcome, DEFAULT_INDEX_WAIT, INDEX_FILE, build_or_wait};
-use crate::index_registry::{IndexKey, query_dir, registry_get_or_init};
+use crate::index_registry::{IndexKey, global_registry, query_dir, registry_get_or_init};
 use crate::join_config::{INTERVAL_JOIN_ALGORITHM, INTERVAL_JOIN_LOW_MEMORY};
 
 /// Index builds in this process since it started (every kind, every query).
@@ -273,6 +273,7 @@ impl IndexJob {
     /// `chunks`: the index stream of this task (mode `broadcast`).
     async fn index(self, chunks: Option<SendableRecordBatchStream>) -> Result<Arc<IndexData>> {
         if let (IndexSource::Broadcast { dir }, Some(mut chunks)) = (&self.source, chunks) {
+            global_registry().enter(self.key.query_id);
             open_index_stream(&mut chunks).await?;
             // Before the registry, where the tasks of a process wait for each other: a waiting task
             // must not hold its stream (`build_or_wait` drops it).
@@ -909,6 +910,33 @@ mod tests {
         let metrics = query.probe().metrics().unwrap();
         let count = |name: &str| metrics.sum_by_name(name).map_or(0, |value| value.as_usize());
         assert_eq!((count("index_builds"), count("index_loads")), (0, 1));
+    }
+
+    /// A process keeps the index of its last query until the next one comes. That one has to let go of it
+    /// before it receives its own index, or both are in memory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn previous_index_is_dropped_before_the_next_is_received() {
+        let _serial = EXECUTES_INDEXED_PROBE.lock().await;
+        let first = Query::new(IndexKind::Nearest, 0xda, IndexMode::Broadcast).await;
+        let build = Arc::new(first.index_build());
+        first.with_index_input(build).rows().await;
+        assert_eq!(global_registry().len(), 1);
+
+        let next = Query::new(IndexKind::Nearest, 0xdb, IndexMode::Broadcast).await;
+        let (build, context) = (Arc::new(next.index_build()), next.session.task_ctx());
+        let held = Arc::new(AtomicU64::new(u64::MAX));
+        let seen = Arc::clone(&held);
+        let next = next.with_index_input(TestInput::new(Box::new(move |_| {
+            let (build, context, seen) = (Arc::clone(&build), Arc::clone(&context), Arc::clone(&seen));
+            let index = async move {
+                seen.store(global_registry().len() as u64, Ordering::SeqCst);
+                Ok::<_, DataFusionError>(build.execute(0, context)?.skip(1))
+            };
+            let greeting = futures::stream::once(async { Ok(empty_chunk()) });
+            chunk_stream(greeting.chain(futures::stream::once(index).try_flatten()))
+        })));
+        assert!(!next.rows().await.is_empty());
+        assert_eq!(held.load(Ordering::SeqCst), 0, "indexes held while the next one is received");
     }
 
     /// datafusion-distributed 5.0.0 ends the stream of a task that panicked like the stream of a
