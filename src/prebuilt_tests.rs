@@ -70,7 +70,7 @@ fn borrowed_tree<T: Clone + Copy + Default + Plain, I: IntWithMax + Plain>(tree:
 }
 
 /// The rows of `batches` as text, sorted: a row multiset independent of batch boundaries.
-fn row_multiset(batches: &[RecordBatch]) -> Vec<String> {
+pub(crate) fn row_multiset(batches: &[RecordBatch]) -> Vec<String> {
     let mut rows = Vec::new();
     for batch in batches {
         for row in 0..batch.num_rows() {

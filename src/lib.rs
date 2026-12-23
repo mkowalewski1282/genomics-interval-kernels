@@ -13,7 +13,8 @@
 //! - `plan_props`         - plan properties of the kernel nodes built with a struct literal
 //! - `join_config`        - the interval-join settings assumed by every engine
 //! - `indexed_probe`      - `IndexedProbeExec`: an indexed operation in one stage, the index built once
-//! - `index_file`         - the index file of index mode shared (Arrow IPC, mapped without a copy)
+//! - `index_build`        - `IndexBuildExec`: the index as a stream of bytes for an engine that broadcasts it
+//! - `index_file`         - the index file (Arrow IPC, mapped without a copy)
 //! - `index_lock`         - building an index once per host under a lock file
 //! - `index_registry`     - the per-process registry of the current query's indexes
 //! - `streaming_subtract` - subtract streamed over the union of df2's intervals
@@ -35,6 +36,7 @@ pub mod checksum;
 pub mod distributed;
 #[cfg(feature = "flight")]
 pub mod flight_stream;
+pub mod index_build;
 pub mod index_file;
 pub mod index_lock;
 pub mod index_registry;

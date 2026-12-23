@@ -67,7 +67,7 @@ impl OptionTag for ResultMode {
 
 impl OptionTag for IndexMode {
     fn from_tag(tag: u8) -> Result<Self> {
-        [IndexMode::Shared, IndexMode::Local]
+        [IndexMode::Shared, IndexMode::Local, IndexMode::Broadcast]
             .get(tag as usize)
             .copied()
             .ok_or_else(|| bad_tag("index mode", tag))
@@ -115,8 +115,9 @@ impl DistOptions {
         let index_mode = match value(INDEX_MODE_ENV).as_deref() {
             None | Some("shared") => IndexMode::Shared,
             Some("local") => IndexMode::Local,
+            Some("broadcast") => IndexMode::Broadcast,
             Some(other) => {
-                return Err(format!("{INDEX_MODE_ENV}: expected shared or local, got {other:?}"));
+                return Err(format!("{INDEX_MODE_ENV}: expected shared, local or broadcast, got {other:?}"));
             }
         };
         let overlap_side = match value(OVERLAP_INDEX_SIDE_ENV).as_deref() {
@@ -302,6 +303,18 @@ mod tests {
         assert_eq!(set.index_mode, IndexMode::Local);
         assert_eq!(set.overlap_side, OverlapSide::Right);
         assert_eq!(set.index_dir, std::path::PathBuf::from("/tmp/idx"));
+        let broadcast = DistOptions::from_lookup(lookup(&[(INDEX_MODE_ENV, "broadcast")])).unwrap();
+        assert_eq!(broadcast.index_mode, IndexMode::Broadcast);
+    }
+
+    /// The tags are written into plans: the older modes keep theirs.
+    #[test]
+    fn index_mode_tags() {
+        for (tag, mode) in [IndexMode::Shared, IndexMode::Local, IndexMode::Broadcast].into_iter().enumerate() {
+            assert_eq!(mode as usize, tag);
+            assert_eq!(IndexMode::from_tag(tag as u8).unwrap(), mode);
+        }
+        assert!(IndexMode::from_tag(3).is_err());
     }
 
     #[test]

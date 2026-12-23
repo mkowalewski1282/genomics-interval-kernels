@@ -27,9 +27,9 @@
 //! exceed the rows the tasks report, which `finish` also rejects. Rows are never lost or
 //! counted twice in silence.
 //!
-//! The same code in both engines (feature `flight`): ballista-genomics sends from the tasks of
+//! The same code in the engines that have this mode (feature `flight`): ballista-genomics sends from the tasks of
 //! the last stage of its plan, sail-genomics from its `mapInArrow` tasks. The end marker keeps
-//! its historical value, so receivers of either engine accept both.
+//! its historical value, so a receiver of either engine accepts both.
 
 use std::collections::HashSet;
 use std::net::Ipv4Addr;

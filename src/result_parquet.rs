@@ -14,8 +14,8 @@
 //! file with the schema and no row groups.
 //!
 //! Failures and retries: a partition that fails (an error of its input, of the writer, of the
-//! disk) or whose task is cancelled after its file was created removes that file instead of
-//! leaving one without its footer; only a killed process can still leave such a file. An
+//! disk) or whose task is cancelled removes the file it created instead of leaving one without
+//! its footer; only a killed process can still leave such a file. An
 //! attempt of a retried task has a file name of its own (Ballista's task id carries the attempt,
 //! sail-genomics numbers every task), so a retry does not meet the file of the failed attempt;
 //! two complete sets of files in one directory are detected by the caller, which gives every
@@ -23,10 +23,10 @@
 //! existing file is an error, never overwritten - a last guard against two writers.
 //!
 //! Reading the files back: the Arrow schema is kept in their metadata, so a reader gets the
-//! string type the engine wrote - `Utf8View` (Ballista) or `Utf8` (Sail); the Parquet types are
-//! the same (`BYTE_ARRAY`, `String`).
+//! string type the engine wrote - `Utf8View` (the engines that run DataFusion plans) or `Utf8`
+//! (Sail); the Parquet types are the same (`BYTE_ARRAY`, `String`).
 //!
-//! The file settings (`result_writer_properties`) are the benchmark's, shared by both engines
+//! The file settings (`result_writer_properties`) are the benchmark's, shared by the engines
 //! and matched by polars-bio's DataFusion writer: snappy, row groups of `RESULT_ROW_GROUP_ROWS`
 //! rows, dictionary encoding, DataFusion's page and statistics defaults; the Arrow schema is kept
 //! in the file's metadata (DataFusion's default).
@@ -40,7 +40,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, UInt64Array};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result, exec_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::parquet::arrow::AsyncArrowWriter;
 use datafusion::parquet::arrow::arrow_writer::ArrowWriterOptions;
@@ -110,6 +110,20 @@ impl Drop for Unfinished {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// Creates the file of a partition. The file and its guard are made in one step on a blocking
+/// thread, which finishes that step also for a task that was cancelled meanwhile: the guard is then
+/// dropped with the result nobody takes, and removes the file.
+async fn create_file(path: PathBuf) -> Result<(tokio::fs::File, Unfinished)> {
+    let created = tokio::task::spawn_blocking(move || {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => Ok((file, Unfinished(Some(path)))),
+            Err(e) => exec_err!("result parquet: cannot create {}: {e}", path.display()),
+        }
+    });
+    let (file, unfinished) = created.await.map_err(|e| DataFusionError::External(Box::new(e)))??;
+    Ok((tokio::fs::File::from_std(file), unfinished))
 }
 
 /// See the module documentation.
@@ -227,15 +241,7 @@ impl ExecutionPlan for ResultParquetExec {
         let output_rows = MetricBuilder::new(&self.metrics).output_rows(partition);
         let bytes_written = MetricBuilder::new(&self.metrics).counter("bytes_written", partition);
         let row = async move {
-            let file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .await
-                .map_err(|e| {
-                    DataFusionError::Execution(format!("result parquet: cannot create {}: {e}", path.display()))
-                })?;
-            let unfinished = Unfinished(Some(path.clone()));
+            let (file, unfinished) = create_file(path.clone()).await?;
             let options = ArrowWriterOptions::new().with_properties(result_writer_properties());
             let mut writer = AsyncArrowWriter::try_new_with_options(file, Arc::clone(renamed.schema()), options)?;
             let mut rows = 0u64;
@@ -600,6 +606,29 @@ mod tests {
         let stream = node.execute(0, SessionContext::new().task_ctx()).unwrap();
         let error = stream.try_collect::<Vec<_>>().await.unwrap_err().to_string();
         assert!(error.contains("the input failed"), "{error}");
+        assert!(parquet_files(dir.path()).is_empty(), "{:?}", parquet_files(dir.path()));
+    }
+
+    /// A task cancelled before the thread that creates its file has run: the file is created for a
+    /// task that is gone.
+    #[test]
+    fn partition_cancelled_while_creating_its_file_leaves_no_file() {
+        // One blocking thread, held until the task is dropped; a later call on it runs after the
+        // creation.
+        let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let op = DistOp::Subtract;
+        let input = op_input_with(op, false, &[&[(1, 3)]]);
+        let node = ResultParquetExec::try_new(input, op, normalized_columns(op, &cols()), dir.path().into()).unwrap();
+        runtime.block_on(async {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || held.recv());
+            let mut stream = node.execute(0, SessionContext::new().task_ctx()).unwrap();
+            assert!(futures::poll!(stream.next()).is_pending());
+            drop(stream);
+            release.send(()).unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        });
         assert!(parquet_files(dir.path()).is_empty(), "{:?}", parquet_files(dir.path()));
     }
 

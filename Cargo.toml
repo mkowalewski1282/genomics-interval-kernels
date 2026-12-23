@@ -11,7 +11,7 @@ repository = "https://github.com/mkowalewski1282/genomics-interval-kernels"
 # crates that depend on this one.
 test-util = []
 # Result mode stream: the result transport over Arrow Flight (`flight_stream`) and the node that
-# sends a task's result (`result_stream`), the same code in both engines.
+# sends a task's result (`result_stream`), the same code in the engines that have it.
 flight = ["dep:arrow-flight", "dep:tonic", "dep:tokio-stream"]
 # The layer shared by the engines whose tasks are DataFusion physical plans (ballista-genomics,
 # datafusion-distributed-genomics): `distributed`.
