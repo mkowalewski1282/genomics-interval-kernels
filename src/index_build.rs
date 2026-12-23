@@ -16,6 +16,11 @@
 //! host has one copy of the index, and the sender may forget a chunk as soon as the writing tasks
 //! have read it.
 //!
+//! The first chunk is empty and comes before the index is built; every task reads it before it may
+//! drop its stream (`open_index_stream`). An engine may open a stream only when it is first read, and
+//! then a stream dropped unread is one the sender keeps waiting for, with the whole index in memory:
+//! datafusion-distributed 5.0.0 means to tell the sender, but the drop also stops the task that would.
+//!
 //! A stream that ends early (a sender that died in an engine that does not report it) is an error:
 //! the footer is at the end of the file, and the file is opened before the other tasks can see it
 //! (`receive_index`).
@@ -35,7 +40,7 @@ use datafusion::arrow::array::{Array, AsArray, BinaryArray, RecordBatch};
 use datafusion::arrow::buffer::{Buffer, OffsetBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::common::{DataFusionError, Result, exec_err, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -163,12 +168,39 @@ impl ExecutionPlan for IndexBuildExec {
             Ok::<_, DataFusionError>(stream.build())
         };
         let chunks = futures::stream::once(chunks).try_flatten();
+        let chunks = futures::stream::once(async { chunk(Vec::new()) }).chain(chunks);
         Ok(Box::pin(RecordBatchStreamAdapter::new(index_chunk_schema(), chunks)))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
     }
+}
+
+fn chunk(bytes: Vec<u8>) -> Result<RecordBatch> {
+    let offsets = OffsetBuffer::from_lengths([bytes.len()]);
+    let chunk = BinaryArray::try_new(offsets, Buffer::from_vec(bytes), None)?;
+    Ok(RecordBatch::try_new(index_chunk_schema(), vec![Arc::new(chunk)])?)
+}
+
+/// The bytes in a batch of an index stream.
+fn chunk_bytes(batch: &RecordBatch) -> Result<impl Iterator<Item = &[u8]>> {
+    match batch.column(0).as_binary_opt::<i32>() {
+        Some(column) => Ok(column.iter().flatten()),
+        None => internal_err!("index stream: a chunk of type {}", batch.column(0).data_type()),
+    }
+}
+
+/// Reads the empty first chunk of an index stream: from then on the sender knows of this reader, and
+/// notices when it drops the stream (see the module documentation).
+pub(crate) async fn open_index_stream(chunks: &mut SendableRecordBatchStream) -> Result<()> {
+    let Some(first) = chunks.next().await else {
+        return exec_err!("the index stream is not complete (it ended before its first chunk)");
+    };
+    if chunk_bytes(&first?)?.any(|bytes| !bytes.is_empty()) {
+        return internal_err!("index stream: the first chunk is not empty");
+    }
+    Ok(())
 }
 
 /// Cuts what is written to it into chunks and sends them; the last one is sent by `finish`.
@@ -193,13 +225,10 @@ impl ChunkWriter {
     }
 
     fn send(&mut self) -> std::io::Result<()> {
-        let bytes = Buffer::from_vec(std::mem::take(&mut self.chunk));
-        self.sent += bytes.len() as u64;
-        let chunk = BinaryArray::try_new(OffsetBuffer::from_lengths([bytes.len()]), bytes, None)
-            .and_then(|chunk| RecordBatch::try_new(index_chunk_schema(), vec![Arc::new(chunk)]))
-            .map_err(std::io::Error::other)?;
+        self.sent += self.chunk.len() as u64;
+        let batch = chunk(std::mem::take(&mut self.chunk)).map_err(std::io::Error::other)?;
         self.chunks
-            .blocking_send(Ok(chunk))
+            .blocking_send(Ok(batch))
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "nobody reads the index stream"))
     }
 }
@@ -221,7 +250,7 @@ impl Write for ChunkWriter {
     }
 }
 
-/// Writes the chunks of an index stream to `path` and opens the file, which fails unless the
+/// Writes the chunks of an index stream (after `open_index_stream`) to `path` and opens the file, which fails unless the
 /// stream was complete (the footer of the file is its end); returns the size of the file.
 pub(crate) async fn receive_index(mut chunks: SendableRecordBatchStream, path: &Path, kind: IndexKind) -> Result<u64> {
     let mut file = File::create(path)?;
@@ -229,10 +258,7 @@ pub(crate) async fn receive_index(mut chunks: SendableRecordBatchStream, path: &
     while let Some(batch) = chunks.next().await {
         let batch = batch?;
         started.get_or_insert_with(Instant::now);
-        let Some(column) = batch.column(0).as_binary_opt::<i32>() else {
-            return internal_err!("index stream: a chunk of type {}", batch.column(0).data_type());
-        };
-        for chunk in column.iter().flatten() {
+        for chunk in chunk_bytes(&batch)? {
             file.write_all(chunk)?;
             bytes += chunk.len() as u64;
         }
@@ -256,7 +282,7 @@ mod tests {
     const COLS: (&str, &str, &str) = ("contig", "pos_start", "pos_end");
 
     /// The bytes of the chunks, one `Vec` per chunk.
-    fn chunk_bytes(batches: &[RecordBatch]) -> Vec<Vec<u8>> {
+    fn contents(batches: &[RecordBatch]) -> Vec<Vec<u8>> {
         batches
             .iter()
             .map(|batch| {
@@ -277,7 +303,7 @@ mod tests {
         while let Some(batch) = rx.recv().await {
             batches.push(batch.unwrap());
         }
-        (writing.await.unwrap(), chunk_bytes(&batches))
+        (writing.await.unwrap(), contents(&batches))
     }
 
     #[tokio::test]

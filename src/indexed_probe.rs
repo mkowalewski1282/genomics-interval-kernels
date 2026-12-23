@@ -60,7 +60,7 @@ use crate::plan_props::{placeholder_props, recompute_with_children};
 use futures::{StreamExt, TryStreamExt};
 
 use crate::types::{Cols, IndexMode, TableRef};
-use crate::index_build::{index_chunk_schema, receive_index};
+use crate::index_build::{index_chunk_schema, open_index_stream, receive_index};
 use crate::index_file::{IndexData, IndexKind, SubtractIndex, open_index_file, write_index_file};
 use crate::streaming_subtract::subtract_stream;
 use crate::index_lock::{BuildOutcome, DEFAULT_INDEX_WAIT, INDEX_FILE, build_or_wait};
@@ -272,7 +272,8 @@ struct IndexJob {
 impl IndexJob {
     /// `chunks`: the index stream of this task (mode `broadcast`).
     async fn index(self, chunks: Option<SendableRecordBatchStream>) -> Result<Arc<IndexData>> {
-        if let (IndexSource::Broadcast { dir }, Some(chunks)) = (&self.source, chunks) {
+        if let (IndexSource::Broadcast { dir }, Some(mut chunks)) = (&self.source, chunks) {
+            open_index_stream(&mut chunks).await?;
             // Before the registry, where the tasks of a process wait for each other: a waiting task
             // must not hold its stream (`build_or_wait` drops it).
             let kind = self.op.kind();
@@ -833,6 +834,10 @@ mod tests {
         }
     }
 
+    fn empty_chunk() -> RecordBatch {
+        RecordBatch::try_new(index_chunk_schema(), vec![Arc::new(BinaryArray::from_vec(vec![b""]))]).unwrap()
+    }
+
     fn chunk_stream(
         chunks: impl futures::Stream<Item = Result<RecordBatch>> + Send + 'static,
     ) -> SendableRecordBatchStream {
@@ -852,14 +857,16 @@ mod tests {
         }
     }
 
-    /// The stream that is read waits for the others to be dropped: with a task that kept its
-    /// stream while waiting for the file the query would not end.
+    /// Every stream is opened (its empty first chunk is read), then the one that is read on waits for
+    /// the others to be dropped: with a task that kept its stream while waiting for the file the query
+    /// would not end.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn one_partition_writes_the_index_the_others_map_it() {
         let _serial = EXECUTES_INDEXED_PROBE.lock().await;
         let query = Query::new(IndexKind::Nearest, 0xd0, IndexMode::Broadcast).await;
         let (build, context) = (Arc::new(query.index_build()), query.session.task_ctx());
         let (open, read) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let opened = Arc::new(AtomicU64::new(0));
 
         struct Open(Arc<AtomicU64>);
         impl Drop for Open {
@@ -869,19 +876,24 @@ mod tests {
         }
 
         let input = TestInput::new({
-            let (open, read) = (Arc::clone(&open), Arc::clone(&read));
+            let (open, read, opened) = (Arc::clone(&open), Arc::clone(&read), Arc::clone(&opened));
             Box::new(move |_| {
                 open.fetch_add(1, Ordering::SeqCst);
                 let (this, open, read) = (Open(Arc::clone(&open)), Arc::clone(&open), Arc::clone(&read));
-                let (build, context) = (Arc::clone(&build), Arc::clone(&context));
-                let first = async move {
+                let (build, context, opened) = (Arc::clone(&build), Arc::clone(&context), Arc::clone(&opened));
+                let greeting = async move {
+                    opened.fetch_add(1, Ordering::SeqCst);
+                    Ok(empty_chunk())
+                };
+                let index = async move {
                     read.fetch_add(1, Ordering::SeqCst);
                     while open.load(Ordering::SeqCst) > 1 {
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     }
-                    build.execute(0, context)
+                    Ok::<_, DataFusionError>(build.execute(0, context)?.skip(1))
                 };
-                chunk_stream(futures::stream::once(first).try_flatten().inspect(move |_| {
+                let chunks = futures::stream::once(greeting).chain(futures::stream::once(index).try_flatten());
+                chunk_stream(chunks.inspect(move |_| {
                     let _ = &this;
                 }))
             })
@@ -891,7 +903,7 @@ mod tests {
         let rows = tokio::time::timeout(std::time::Duration::from_secs(20), query.rows()).await;
         assert!(!rows.expect("a waiting task holds its stream").is_empty());
         assert_eq!(index_builds_in_process() - before, 1);
-        assert_eq!(input.executed.load(Ordering::SeqCst), 3);
+        assert_eq!((input.executed.load(Ordering::SeqCst), opened.load(Ordering::SeqCst)), (3, 3));
         assert_eq!((read.load(Ordering::SeqCst), open.load(Ordering::SeqCst)), (1, 0));
         assert_eq!(query.index_files(), ["index.arrow", "index.lock"]);
         let metrics = query.probe().metrics().unwrap();
@@ -908,23 +920,28 @@ mod tests {
             let query = Query::new(kind, 0xe00 + (i as u128) * 16, IndexMode::Broadcast).await;
             let index = query.index_build().execute(0, query.session.task_ctx()).unwrap();
             let chunks: Vec<RecordBatch> = index.try_collect().await.unwrap();
-            assert_eq!(chunks.len(), 1, "{kind:?}: small data in one chunk");
-            let bytes = chunks[0].column(0).as_binary::<i32>().value(0).to_vec();
+            assert_eq!(chunks.len(), 2, "{kind:?}: the empty chunk and small data in one chunk");
+            assert_eq!(chunks[0], empty_chunk());
+            let bytes = chunks[1].column(0).as_binary::<i32>().value(0).to_vec();
             let part = |range: std::ops::Range<usize>| {
                 let chunk = Arc::new(BinaryArray::from_vec(vec![&bytes[range]])) as _;
                 RecordBatch::try_new(index_chunk_schema(), vec![chunk]).unwrap()
             };
             let (half, last) = (bytes.len() / 2, bytes.len() - 1);
             let failed = || exec_datafusion_err!("the sender failed");
-            // (the stream, what the error of the query says)
-            let streams: [(Vec<Option<RecordBatch>>, &str); 5] = [
-                (vec![], "index stream"),
-                (vec![Some(part(0..half))], "index stream"),
-                (vec![Some(part(0..half)), Some(part(half..last))], "index stream"),
-                (vec![Some(part(0..half)), None], "the sender failed"),
-                (vec![Some(part(0..half)), Some(part(half..bytes.len()))], ""),
+            let empty = || Some(empty_chunk());
+            // (the stream, what the error of the query says, whether a task began to write the file)
+            let streams: [(Vec<Option<RecordBatch>>, &str, bool); 8] = [
+                (vec![], "not complete", false),
+                (vec![None], "the sender failed", false),
+                (vec![Some(part(0..half)), Some(part(half..bytes.len()))], "first chunk is not empty", false),
+                (vec![empty()], "not complete", true),
+                (vec![empty(), Some(part(0..half))], "not complete", true),
+                (vec![empty(), Some(part(0..half)), Some(part(half..last))], "not complete", true),
+                (vec![empty(), Some(part(0..half)), None], "the sender failed", true),
+                (vec![empty(), Some(part(0..half)), Some(part(half..bytes.len()))], "", true),
             ];
-            for (j, (stream, expected)) in streams.into_iter().enumerate() {
+            for (j, (stream, expected, writes)) in streams.into_iter().enumerate() {
                 let query = Query::new(kind, 0xe01 + (i * 16 + j) as u128, IndexMode::Broadcast).await;
                 let query = query.with_index_input(TestInput::new(Box::new(move |_| {
                     let items: Vec<Result<RecordBatch>> =
@@ -941,7 +958,9 @@ mod tests {
                     let error = part.unwrap_err().to_string();
                     assert!(error.contains(expected), "{kind:?}, stream {j}: {error}");
                 }
-                assert_eq!(query.index_files(), ["index.error", "index.lock"], "{kind:?}, stream {j}");
+                if writes {
+                    assert_eq!(query.index_files(), ["index.error", "index.lock"], "{kind:?}, stream {j}");
+                }
             }
             drop(query.dir);
         }
