@@ -1,4 +1,4 @@
-//! The index file of index mode `shared`.
+//! The index file of index modes `shared` and `broadcast`.
 //!
 //! One uncompressed Arrow IPC file per query and index kind
 //! (`BIO_INDEX_DIR/<query_id>/<kind>/index.arrow`), written once by the task that builds the
@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -379,15 +379,22 @@ pub fn write_index_file(path: &Path, data: &IndexData) -> Result<u64> {
 
 pub(crate) fn write_index_file_with_header(path: &Path, data: &IndexData, header: &Header) -> Result<u64> {
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    let schema = section_schema(header);
-    {
-        let file = BufWriter::new(File::create(&tmp)?);
-        let mut writer = FileWriter::try_new_with_options(file, &schema, write_options()?)?;
-        write_sections(data, |section| Ok(writer.write(&section.batch(&schema)?)?))?;
-        writer.finish()?;
-    }
+    write_with_header(BufWriter::new(File::create(&tmp)?), data, header)?;
     std::fs::rename(&tmp, path)?;
     Ok(std::fs::metadata(path)?.len())
+}
+
+/// Writes `data` to `writer` as an index file - the bytes `write_index_file` puts into the file -
+/// flushes it and returns it.
+pub fn write_index_to<W: Write>(writer: W, data: &IndexData) -> Result<W> {
+    write_with_header(writer, data, &Header::current(data.kind()))
+}
+
+fn write_with_header<W: Write>(writer: W, data: &IndexData, header: &Header) -> Result<W> {
+    let schema = section_schema(header);
+    let mut writer = FileWriter::try_new_with_options(writer, &schema, write_options()?)?;
+    write_sections(data, |section| Ok(writer.write(&section.batch(&schema)?)?))?;
+    Ok(writer.into_inner()?)
 }
 
 /// Maps the index file at `path` and uses its arrays in place (see the module documentation).
@@ -588,7 +595,7 @@ impl Loaded {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_util::{interval_batch, next};
     use coitrees::{COITree, Interval, IntervalTree};
@@ -615,7 +622,7 @@ mod tests {
         out
     }
 
-    fn overlap_side() -> PrebuiltBuildSide {
+    pub(crate) fn overlap_side() -> PrebuiltBuildSide {
         let batch = interval_batch(1_000, 21);
         let mut state = 5u64;
         let trees: Vec<COITree<usize, u32>> = (0..3)

@@ -1,5 +1,5 @@
 //! A `PhysicalExtensionCodec` for the nodes of the operations -
-//! `IndexedProbeExec` (`indexed_probe.rs`), `PartialMergeExec` and `FinalMergeExec`
+//! `IndexedProbeExec` (`indexed_probe.rs`), `IndexBuildExec` (`index_build.rs`), `PartialMergeExec` and `FinalMergeExec`
 //! (`two_phase_merge.rs`) and the result sink of result mode A (`ResultSinkExec`,
 //! `result_sink.rs`), the result stream of mode stream (`ResultStreamExec`, `result_stream.rs`)
 //! and the Parquet writer of mode parquet (`ResultParquetExec`, `result_parquet.rs`) - and for the
@@ -41,6 +41,7 @@ use crate::distributed::codec_io::*;
 use crate::distributed::physical_codec::IntervalJoinPhysicalCodec;
 use crate::distributed::dist_options::{IndexMode, OptionTag, ResultMode};
 use crate::distributed::dist_payload::{Cols, DistOp, DistOpCodec, TableRef};
+use crate::index_build::IndexBuildExec;
 use crate::indexed_probe::{IndexedProbeExec, ProbeOp};
 use crate::two_phase_merge::{FinalMergeExec, PartialMergeExec};
 use crate::distributed::dist_options::StreamEndpoint;
@@ -62,6 +63,7 @@ const TAG_PARTIAL_MERGE: u8 = 8;
 const TAG_FINAL_MERGE: u8 = 9;
 const TAG_RESULT_STREAM: u8 = 10;
 const TAG_RESULT_PARQUET: u8 = 11;
+const TAG_INDEX_BUILD: u8 = 12;
 
 #[derive(Debug)]
 pub struct BioRangesPhysicalCodec {
@@ -298,11 +300,40 @@ fn decode_result_sink(
 /// `IndexedProbeExec` (`indexed_probe.rs`): the operation, the query's index options, the
 /// indexed table, the result schema and the kernel template - a small plan of its own (no data;
 /// the indexed input appears only as a file scan), serialized with this codec. The probe input
-/// is the node's child.
+/// is the node's child, the index input of index mode `broadcast` its second one.
 fn encode_indexed_probe(node: &IndexedProbeExec, codec: &BioRangesPhysicalCodec, buf: &mut Vec<u8>) -> Result<()> {
     write_magic(buf, BIO_PHYS_MAGIC);
     write_u8(buf, TAG_INDEXED_PROBE);
-    match node.op {
+    write_probe_op(buf, node.op);
+    write_bytes(buf, &node.query_id.to_le_bytes());
+    write_u8(buf, node.index_mode as u8);
+    write_str(buf, &node.index_dir.to_string_lossy());
+    write_str(buf, &node.indexed.name);
+    write_str(buf, &node.indexed.path);
+    write_cols(buf, &node.indexed_cols.as_tuple());
+    write_cols(buf, &node.probe_cols.as_tuple());
+    write_schema(buf, node.schema.as_ref())?;
+    write_template(buf, &node.template, codec)
+}
+
+fn write_template(buf: &mut Vec<u8>, template: &Arc<dyn ExecutionPlan>, codec: &BioRangesPhysicalCodec) -> Result<()> {
+    let mut node = Vec::new();
+    PhysicalPlanNode::try_from_physical_plan(Arc::clone(template), codec)?.try_encode(&mut node)?;
+    write_bytes(buf, &node);
+    Ok(())
+}
+
+fn read_template(
+    buf: &[u8],
+    pos: &mut usize,
+    codec: &BioRangesPhysicalCodec,
+    registry: &TaskContext,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    PhysicalPlanNode::try_decode(read_bytes(buf, pos)?)?.try_into_physical_plan(registry, codec)
+}
+
+fn write_probe_op(buf: &mut Vec<u8>, op: ProbeOp) {
+    match op {
         ProbeOp::Overlap { swapped, strict } => {
             write_u8(buf, 0);
             write_bool(buf, swapped);
@@ -325,28 +356,10 @@ fn encode_indexed_probe(node: &IndexedProbeExec, codec: &BioRangesPhysicalCodec,
             write_bool(buf, strict);
         }
     }
-    write_bytes(buf, &node.query_id.to_le_bytes());
-    write_u8(buf, node.index_mode as u8);
-    write_str(buf, &node.index_dir.to_string_lossy());
-    write_str(buf, &node.indexed.name);
-    write_str(buf, &node.indexed.path);
-    write_cols(buf, &node.indexed_cols.as_tuple());
-    write_cols(buf, &node.probe_cols.as_tuple());
-    write_schema(buf, node.schema.as_ref())?;
-    let mut template = Vec::new();
-    PhysicalPlanNode::try_from_physical_plan(Arc::clone(&node.template), codec)?.try_encode(&mut template)?;
-    write_bytes(buf, &template);
-    Ok(())
 }
 
-fn decode_indexed_probe(
-    codec: &BioRangesPhysicalCodec,
-    buf: &[u8],
-    pos: &mut usize,
-    inputs: &[Arc<dyn ExecutionPlan>],
-    registry: &TaskContext,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let op = match read_u8(buf, pos)? {
+fn read_probe_op(buf: &[u8], pos: &mut usize) -> Result<ProbeOp> {
+    Ok(match read_u8(buf, pos)? {
         0 => ProbeOp::Overlap { swapped: read_bool(buf, pos)?, strict: read_bool(buf, pos)? },
         1 => ProbeOp::Nearest {
             k: read_u32(buf, pos)?,
@@ -359,7 +372,42 @@ fn decode_indexed_probe(
         other => {
             return Err(DataFusionError::Internal(format!("IndexedProbeExec: invalid operation tag {other}")));
         }
-    };
+    })
+}
+
+/// `IndexBuildExec` (`index_build.rs`): a leaf with the operation, the indexed table and the kernel
+/// template, as in the `IndexedProbeExec` it feeds.
+fn encode_index_build(node: &IndexBuildExec, codec: &BioRangesPhysicalCodec, buf: &mut Vec<u8>) -> Result<()> {
+    write_magic(buf, BIO_PHYS_MAGIC);
+    write_u8(buf, TAG_INDEX_BUILD);
+    write_probe_op(buf, node.op);
+    write_str(buf, &node.indexed.name);
+    write_str(buf, &node.indexed.path);
+    write_cols(buf, &node.indexed_cols.as_tuple());
+    write_template(buf, &node.template, codec)
+}
+
+fn decode_index_build(
+    codec: &BioRangesPhysicalCodec,
+    buf: &[u8],
+    pos: &mut usize,
+    registry: &TaskContext,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let op = read_probe_op(buf, pos)?;
+    let indexed = TableRef::new(read_str(buf, pos)?, read_str(buf, pos)?);
+    let (c, s, e) = read_cols(buf, pos)?;
+    let template = read_template(buf, pos, codec, registry)?;
+    Ok(Arc::new(IndexBuildExec::new(op, indexed, Cols(c, s, e), template)))
+}
+
+fn decode_indexed_probe(
+    codec: &BioRangesPhysicalCodec,
+    buf: &[u8],
+    pos: &mut usize,
+    inputs: &[Arc<dyn ExecutionPlan>],
+    registry: &TaskContext,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let op = read_probe_op(buf, pos)?;
     let id = read_bytes(buf, pos)?;
     let query_id = u128::from_le_bytes(
         id.try_into().map_err(|_| DataFusionError::Internal("IndexedProbeExec: bad query id".into()))?,
@@ -372,14 +420,18 @@ fn decode_indexed_probe(
     let (c, s, e) = read_cols(buf, pos)?;
     let probe_cols = Cols(c, s, e);
     let schema = read_schema(buf, pos)?;
-    let template = PhysicalPlanNode::try_decode(read_bytes(buf, pos)?)?.try_into_physical_plan(registry, codec)?;
+    let template = read_template(buf, pos, codec, registry)?;
     let probe = inputs
         .first()
         .ok_or_else(|| DataFusionError::Internal("IndexedProbeExec: missing input".into()))?
         .clone();
-    Ok(Arc::new(IndexedProbeExec::try_new(
+    let node = IndexedProbeExec::try_new(
         op, query_id, index_mode, index_dir, indexed, indexed_cols, probe, probe_cols, schema, template,
-    )?))
+    )?;
+    Ok(Arc::new(match inputs.get(1) {
+        Some(index_input) => node.with_index_input(Arc::clone(index_input))?,
+        None => node,
+    }))
 }
 
 impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
@@ -403,6 +455,9 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
         }
         if let Some(probe) = node.downcast_ref::<IndexedProbeExec>() {
             return encode_indexed_probe(probe, self, buf);
+        }
+        if let Some(build) = node.downcast_ref::<IndexBuildExec>() {
+            return encode_index_build(build, self, buf);
         }
         if let Some(sink) = node.downcast_ref::<ResultSinkExec>() {
             encode_result_sink(sink, buf);
@@ -441,6 +496,7 @@ impl PhysicalExtensionCodec for BioRangesPhysicalCodec {
             TAG_RESULT_STREAM => decode_result_stream(buf, &mut pos, inputs),
             TAG_RESULT_PARQUET => decode_result_parquet(buf, &mut pos, inputs),
             TAG_INDEXED_PROBE => decode_indexed_probe(self, buf, &mut pos, inputs, registry),
+            TAG_INDEX_BUILD => decode_index_build(self, buf, &mut pos, registry),
             other => Err(DataFusionError::Internal(format!(
                 "BioRangesPhysicalCodec: unknown operation tag {other}"
             ))),
@@ -500,6 +556,52 @@ mod tests {
         assert!(encode(merge(None)).is_ok());
         let err = encode(merge(Some(7))).unwrap_err().to_string();
         assert!(err.contains("expected_rows"), "{err}");
+    }
+
+    /// Index mode `broadcast`: the node that builds the index, and the probe node with the index
+    /// stream as its second child.
+    #[test]
+    fn indexed_probe_with_index_input_round_trips() {
+        let cols = Cols("contig".into(), "pos_start".into(), "pos_end".into());
+        let scan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(crate::test_util::interval_schema()));
+        let op = ProbeOp::Nearest { k: 3, include_overlaps: false, compute_distance: true, strict: true };
+        let indexed = TableRef::new("df2", "/data/ex rna");
+        let build = IndexBuildExec::new(op, indexed.clone(), cols.clone(), Arc::clone(&scan));
+        let node = |mode| {
+            IndexedProbeExec::try_new(
+                op,
+                7,
+                mode,
+                "/dev/shm/index".into(),
+                indexed.clone(),
+                cols.clone(),
+                Arc::clone(&scan),
+                cols.clone(),
+                crate::test_util::interval_schema(),
+                Arc::clone(&scan),
+            )
+            .unwrap()
+        };
+        let round_trip = |plan: Arc<dyn ExecutionPlan>| {
+            let codec = BioRangesPhysicalCodec::default();
+            let proto = PhysicalPlanNode::try_from_physical_plan(plan, &codec).unwrap();
+            proto.try_into_physical_plan(&SessionContext::new().task_ctx(), &codec).unwrap()
+        };
+
+        let decoded = round_trip(Arc::new(node(IndexMode::Broadcast).with_index_input(Arc::new(build)).unwrap()));
+        let probe = decoded.downcast_ref::<IndexedProbeExec>().unwrap();
+        assert_eq!((probe.op, probe.query_id, probe.index_mode), (op, 7, IndexMode::Broadcast));
+        assert_eq!(probe.probe.name(), "EmptyExec");
+        let build = probe.index_input.as_ref().unwrap().downcast_ref::<IndexBuildExec>().unwrap();
+        assert_eq!((build.op, &build.indexed, &build.indexed_cols), (op, &indexed, &cols));
+        assert_eq!(build.template.schema(), crate::test_util::interval_schema());
+
+        for mode in [IndexMode::Shared, IndexMode::Local, IndexMode::Broadcast] {
+            let decoded = round_trip(Arc::new(node(mode)));
+            let probe = decoded.downcast_ref::<IndexedProbeExec>().unwrap();
+            assert_eq!(probe.index_mode, mode);
+            assert!(probe.index_input.is_none());
+        }
     }
 
     /// A node of no operation goes through both codecs to the one the engine gave.

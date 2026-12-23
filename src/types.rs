@@ -207,6 +207,10 @@ pub enum IndexMode {
     Shared,
     /// Built by every process on its own, in memory.
     Local,
+    /// Built once per query by a node of its own (`IndexBuildExec`) and sent by the engine to every
+    /// host, which keeps it in a file in the index directory, mapped by its processes. Kept last:
+    /// the position of a mode is its tag in encoded query options.
+    Broadcast,
 }
 
 impl IndexMode {
@@ -214,6 +218,7 @@ impl IndexMode {
         match self {
             IndexMode::Shared => "shared",
             IndexMode::Local => "local",
+            IndexMode::Broadcast => "broadcast",
         }
     }
 }

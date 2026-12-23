@@ -1,4 +1,5 @@
-//! Building an index once per host: the lock-file protocol of index mode `shared`.
+//! Building an index once per host: the lock-file protocol of index modes `shared` and
+//! `broadcast` (there "building" is writing the received index to the file).
 //!
 //! Every task of a query that needs the index calls `build_or_wait` on the same directory
 //! (`BIO_INDEX_DIR/<query_id>/<kind>`, shared by all cluster processes on the host):
@@ -68,6 +69,9 @@ where
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // In index mode `broadcast` it owns this task's stream of the index, and the sender keeps
+            // every chunk in memory for a stream that is open and not read.
+            drop(build);
             wait_for(dir, &index, timeout).await.map(|path| (path, BuildOutcome::Loaded))
         }
         Err(e) => Err(e.into()),
@@ -189,6 +193,23 @@ mod tests {
             let err = task.await.unwrap().unwrap_err().to_string();
             assert!(err.contains("boom while building"), "{err}");
         }
+    }
+
+    /// In index mode `broadcast` the builder owns a stream of the index: a task that waits must let
+    /// go of it at once, or the sender keeps the whole index in memory for it.
+    #[tokio::test]
+    async fn waiting_task_drops_its_builder_before_it_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(LOCK_FILE), b"").unwrap();
+        let owned = Arc::new(());
+        let held = Arc::clone(&owned);
+        let build = move |_| async move {
+            drop(held);
+            Ok(())
+        };
+        let mut waiting = std::pin::pin!(build_or_wait(dir.path(), build, Duration::from_secs(10)));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert_eq!(Arc::strong_count(&owned), 1);
     }
 
     #[tokio::test]
