@@ -57,6 +57,7 @@ use datafusion::physical_plan::{
 use futures::StreamExt;
 
 use crate::result_sink::{NormalizedColumns, RenamedColumns, result_mode_schema};
+use crate::task_label::task_label;
 use crate::types::DistOp;
 
 /// The maximum number of rows in a row group of a result file (DataFusion's and pyarrow's default).
@@ -81,8 +82,9 @@ pub fn result_writer_properties() -> WriterProperties {
 }
 
 /// The name of the file of a partition: `part-<task id>-<partition>.parquet`, the characters of
-/// the task id outside `[A-Za-z0-9._-]` replaced by `_` (Ballista's id is `TID job/stage.attempt/
-/// task.attempt`, sail-genomics's `sail-genomics/<n>`); `local` without a task id.
+/// the task id (`task_label.rs`) outside `[A-Za-z0-9._-]` replaced by `_` (Ballista's id is `TID
+/// job/stage.attempt/task.attempt`, sail-genomics's `sail-genomics/<n>`, the label of
+/// datafusion-distributed-genomics `task-<n>`); `local` without a task id.
 pub fn part_file_name(task_id: Option<&str>, partition: usize) -> String {
     let id: String = task_id
         .unwrap_or("local")
@@ -220,7 +222,7 @@ impl ExecutionPlan for ResultParquetExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let mut input = self.input.execute(partition, Arc::clone(&context))?;
-        let path = self.dir.join(part_file_name(context.task_id().as_deref(), partition));
+        let path = self.dir.join(part_file_name(task_label(&context).as_deref(), partition));
         let renamed = self.renamed.clone();
         let output_rows = MetricBuilder::new(&self.metrics).output_rows(partition);
         let bytes_written = MetricBuilder::new(&self.metrics).counter("bytes_written", partition);
@@ -413,6 +415,26 @@ mod tests {
                 assert_eq!(checksum.hex(), mode_a_checksum(input, op).await, "{op:?} view={view}");
             }
         }
+    }
+
+    /// Two tasks of an engine without task ids, each with its own label, one directory.
+    #[tokio::test]
+    async fn two_labelled_tasks_write_two_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..2 {
+            let input = op_input_with(DistOp::Merge, true, &[&[(1, 4)]]);
+            let columns = normalized_columns(DistOp::Merge, &cols());
+            let node = ResultParquetExec::try_new(input, DistOp::Merge, columns, dir.path().to_path_buf()).unwrap();
+            let config = datafusion::prelude::SessionConfig::new()
+                .with_extension(Arc::new(crate::task_label::TaskLabel(format!("task-{index}"))));
+            let context = SessionContext::new_with_config(config).task_ctx();
+            collect(Arc::new(node), context).await.unwrap();
+        }
+        let names: Vec<String> = parquet_files(dir.path())
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [0, 1].map(|index| format!("part-task-{index}-0.parquet")));
     }
 
     #[test]

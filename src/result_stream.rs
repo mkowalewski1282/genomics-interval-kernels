@@ -40,6 +40,7 @@ use futures::{Stream, StreamExt};
 
 use crate::flight_stream::{StreamEndpoint, send_stream};
 use crate::result_sink::{NormalizedColumns, RenamedColumns, result_mode_schema};
+use crate::task_label::task_label;
 use crate::types::DistOp;
 
 /// See the module documentation.
@@ -232,9 +233,9 @@ impl ExecutionPlan for ResultStreamExec {
             send_time: MetricBuilder::new(&self.metrics).subset_time("send_time", partition),
             handed_over: None,
         };
-        // The task attempt (`TID job/stage.attempt/task.attempt` in Ballista) and the partition
+        // The task attempt (`task_label.rs`; `TID job/stage.attempt/task.attempt` in Ballista) and the partition
         // within the task's plan: the task's plan holds only its own partitions.
-        let stream = format!("{}/{partition}", context.task_id().unwrap_or_else(|| "local".into()));
+        let stream = format!("{}/{partition}", task_label(&context).unwrap_or_else(|| "local".into()));
         let (endpoint, schema) = (self.endpoint.clone(), wire_schema(self.renamed.schema()));
         let row = async move {
             let rows = send_stream(&endpoint, &stream, schema, outgoing).await?;

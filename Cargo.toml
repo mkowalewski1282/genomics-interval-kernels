@@ -3,7 +3,7 @@ name = "genomics-interval-kernels"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Engine-independent interval kernels, index and planning shared by ballista-genomics and sail-genomics"
+description = "Engine-independent interval kernels, index and planning shared by ballista-genomics, datafusion-distributed-genomics and sail-genomics"
 repository = "https://github.com/mkowalewski1282/genomics-interval-kernels"
 
 [features]
@@ -13,6 +13,9 @@ test-util = []
 # Result mode stream: the result transport over Arrow Flight (`flight_stream`) and the node that
 # sends a task's result (`result_stream`), the same code in both engines.
 flight = ["dep:arrow-flight", "dep:tonic", "dep:tokio-stream"]
+# The layer shared by the engines whose tasks are DataFusion physical plans (ballista-genomics,
+# datafusion-distributed-genomics): `distributed`.
+distributed = ["flight", "dep:datafusion-proto", "dep:prost", "dep:datafusion-datasource"]
 
 [dependencies]
 datafusion = "=55.2.0"
@@ -43,6 +46,12 @@ crc32fast = "1.5"
 arrow-flight = { version = "=59.3.2", optional = true }
 tonic = { version = "0.14", optional = true }
 tokio-stream = { version = "0.1", features = ["net"], optional = true }
+# Feature `distributed`: the codecs of the plan nodes, and the `Morselizer` type of the probe scan's
+# file source (`row_range.rs`; not re-exported by `datafusion`: the same version and no extra
+# features as the copy `datafusion` already builds).
+datafusion-proto = { version = "=55.2.0", optional = true }
+prost = { version = "0.14", optional = true }
+datafusion-datasource = { version = "=55.2.0", default-features = false, optional = true }
 
 [dev-dependencies]
 # Temporary directories in the unit tests.

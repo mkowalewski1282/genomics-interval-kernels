@@ -1,6 +1,6 @@
-//! Engine-independent interval kernels, index and planning, shared by ballista-genomics and
-//! sail-genomics: both engines run the same code, so a difference in their measurements comes
-//! from the engines, not from the algorithms.
+//! Engine-independent interval kernels, index and planning, shared by ballista-genomics,
+//! datafusion-distributed-genomics and sail-genomics: the engines run the same code, so a
+//! difference in their measurements comes from the engines, not from the algorithms.
 //!
 //! The boundary: a stream of Arrow batches of the probe input + an index -> a stream of
 //! batches of the result. The engines provide the probe input (`plan::ProbeSource`), carry the
@@ -17,17 +17,22 @@
 //! - `index_lock`         - building an index once per host under a lock file
 //! - `index_registry`     - the per-process registry of the current query's indexes
 //! - `streaming_subtract` - subtract streamed over the union of df2's intervals
+//! - `task_label`         - the label of a task in the names of its files and streams
 //! - `two_phase_merge`    - merge of equal parts in parallel, then one streaming pass
 //! - `result_sink`        - `ResultSinkExec`: result mode A (row count and checksum per partition)
 //! - `result_parquet`     - `ResultParquetExec`: result mode parquet (every partition's result to its own file)
 //! - `result_stream`      - `ResultStreamExec`: result mode stream (feature `flight`)
 //! - `flight_stream`      - the Arrow Flight transport of result mode stream (feature `flight`)
+//! - `distributed`        - the layer of the engines built on DataFusion plans: options, planning of a
+//!                          query, row ranges, codecs (feature `distributed`)
 //! - `checksum`           - row-order-independent checksum of a result
 //! - `test_util`          - helpers of the unit tests (feature `test-util`)
 //!
 //! The vendored crates and their patches: `vendor/PATCH.md`.
 
 pub mod checksum;
+#[cfg(feature = "distributed")]
+pub mod distributed;
 #[cfg(feature = "flight")]
 pub mod flight_stream;
 pub mod index_file;
@@ -43,6 +48,7 @@ pub mod result_sink;
 pub mod result_stream;
 pub mod session;
 pub mod streaming_subtract;
+pub mod task_label;
 pub mod two_phase_merge;
 pub mod types;
 
