@@ -33,6 +33,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,7 +51,7 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
 };
 use futures::{StreamExt, TryStreamExt};
-use tokio::runtime::Handle;
+use memmap2::MmapMut;
 use tokio::sync::mpsc::Sender;
 
 use crate::index_file::{IndexKind, open_index_file, write_index_to};
@@ -138,8 +139,10 @@ impl ExecutionPlan for IndexBuildExec {
         self.replace_children(children, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))
     }
 
-    /// Nothing is built before the stream is read. The index is built and written on a thread of
-    /// its own, so the runtime of a worker with one CPU keeps answering meanwhile.
+    /// Nothing is built before the stream is read. The index is built where the other index modes
+    /// build it, on the thread of the runtime: on a thread of its own the allocator would take the
+    /// memory from another arena for every query, and keep it. It is written out on a blocking thread,
+    /// while the chunks before are sent.
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         if partition != 0 {
             return internal_err!("IndexBuildExec: no partition {partition}");
@@ -150,14 +153,19 @@ impl ExecutionPlan for IndexBuildExec {
         let build_time = MetricBuilder::new(&self.metrics).subset_time("index_build_time", partition);
         let chunks = async move {
             let mut stream = RecordBatchReceiverStream::builder(index_chunk_schema(), CHUNKS_AHEAD);
-            let (chunks, runtime) = (stream.tx(), Handle::current());
-            stream.spawn_blocking(move || {
+            let chunks = stream.tx();
+            stream.spawn(async move {
                 let started = Instant::now();
-                let data = runtime.block_on(build_index(op, &cols, &template, &context))?;
-                let mut writer = ChunkWriter::new(chunks, INDEX_CHUNK_BYTES);
-                write_index_to(&mut writer, &data)?;
-                let bytes = writer.finish()?;
-                let (elapsed, rows) = (started.elapsed(), indexed_rows(&data));
+                let data = build_index(op, &cols, &template, &context).await?;
+                let rows = indexed_rows(&data);
+                let write = move || -> Result<u64> {
+                    let mut writer = ChunkWriter::new(chunks, INDEX_CHUNK_BYTES);
+                    write_index_to(&mut writer, &data)?;
+                    Ok(writer.finish()?)
+                };
+                let written = tokio::task::spawn_blocking(write).await;
+                let bytes = written.map_err(|e| DataFusionError::External(Box::new(e)))??;
+                let elapsed = started.elapsed();
                 builds.add(1);
                 count_index_build();
                 index_rows.add(rows);
@@ -168,7 +176,7 @@ impl ExecutionPlan for IndexBuildExec {
             Ok::<_, DataFusionError>(stream.build())
         };
         let chunks = futures::stream::once(chunks).try_flatten();
-        let chunks = futures::stream::once(async { chunk(Vec::new()) }).chain(chunks);
+        let chunks = futures::stream::once(async { chunk(Buffer::from(&[])) }).chain(chunks);
         Ok(Box::pin(RecordBatchStreamAdapter::new(index_chunk_schema(), chunks)))
     }
 
@@ -177,9 +185,9 @@ impl ExecutionPlan for IndexBuildExec {
     }
 }
 
-fn chunk(bytes: Vec<u8>) -> Result<RecordBatch> {
+fn chunk(bytes: Buffer) -> Result<RecordBatch> {
     let offsets = OffsetBuffer::from_lengths([bytes.len()]);
-    let chunk = BinaryArray::try_new(offsets, Buffer::from_vec(bytes), None)?;
+    let chunk = BinaryArray::try_new(offsets, bytes, None)?;
     Ok(RecordBatch::try_new(index_chunk_schema(), vec![Arc::new(chunk)])?)
 }
 
@@ -204,29 +212,40 @@ pub(crate) async fn open_index_stream(chunks: &mut SendableRecordBatchStream) ->
 }
 
 /// Cuts what is written to it into chunks and sends them; the last one is sent by `finish`.
+///
+/// A chunk is an anonymous mapping, not memory of the allocator, so it goes back to the system when
+/// its last reader drops it: glibc keeps freed blocks of this size, and the worker that builds the
+/// indexes would grow by the size of an index with every query.
 struct ChunkWriter {
     chunks: Sender<Result<RecordBatch>>,
     chunk_bytes: usize,
-    chunk: Vec<u8>,
+    /// The chunk being written and its length so far.
+    chunk: Option<(MmapMut, usize)>,
     sent: u64,
 }
 
 impl ChunkWriter {
     fn new(chunks: Sender<Result<RecordBatch>>, chunk_bytes: usize) -> Self {
-        Self { chunks, chunk_bytes, chunk: Vec::new(), sent: 0 }
+        Self { chunks, chunk_bytes, chunk: None, sent: 0 }
     }
 
     /// Sends the last chunk; returns the number of bytes sent in all.
     fn finish(mut self) -> std::io::Result<u64> {
-        if !self.chunk.is_empty() {
-            self.send()?;
-        }
+        self.send()?;
         Ok(self.sent)
     }
 
+    /// Sends the chunk being written, if there is one.
     fn send(&mut self) -> std::io::Result<()> {
-        self.sent += self.chunk.len() as u64;
-        let batch = chunk(std::mem::take(&mut self.chunk)).map_err(std::io::Error::other)?;
+        let Some((memory, len)) = self.chunk.take() else {
+            return Ok(());
+        };
+        self.sent += len as u64;
+        let start = NonNull::new(memory.as_ptr() as *mut u8).expect("a mapping has an address");
+        // SAFETY: `len` bytes from the start of `memory` were written; the buffer owns the mapping, which
+        // nothing writes to any more.
+        let bytes = unsafe { Buffer::from_custom_allocation(start, len, Arc::new(memory)) };
+        let batch = chunk(bytes).map_err(std::io::Error::other)?;
         self.chunks
             .blocking_send(Ok(batch))
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "nobody reads the index stream"))
@@ -235,10 +254,17 @@ impl ChunkWriter {
 
 impl Write for ChunkWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.chunk.reserve_exact(self.chunk_bytes - self.chunk.len());
-        let taken = bytes.len().min(self.chunk_bytes - self.chunk.len());
-        self.chunk.extend_from_slice(&bytes[..taken]);
-        if self.chunk.len() == self.chunk_bytes {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        if self.chunk.is_none() {
+            self.chunk = Some((MmapMut::map_anon(self.chunk_bytes)?, 0));
+        }
+        let (memory, len) = self.chunk.as_mut().expect("set above");
+        let taken = bytes.len().min(self.chunk_bytes - *len);
+        memory[*len..*len + taken].copy_from_slice(&bytes[..taken]);
+        *len += taken;
+        if *len == self.chunk_bytes {
             self.send()?;
         }
         Ok(taken)
@@ -323,6 +349,50 @@ mod tests {
             assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), sizes);
             assert_eq!(chunks.concat(), bytes);
         }
+    }
+
+    /// The memory of a chunk is given back when the chunk is dropped, not kept by the allocator: the
+    /// worker that builds the index of every query would grow by the size of the index each time.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_dropped_chunk_goes_back_to_the_system() {
+        let (tx, mut rx) = mpsc::channel(4);
+        tokio::task::spawn_blocking(move || {
+            let mut writer = ChunkWriter::new(tx, INDEX_CHUNK_BYTES);
+            writer.write_all(&vec![7; 2 * INDEX_CHUNK_BYTES + 5]).unwrap();
+            writer.finish().unwrap()
+        })
+        .await
+        .unwrap();
+        // Of a mapping, the bytes in memory (0 when there is none at `address`).
+        let resident = |address: usize| {
+            let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let mut inside = false;
+            for line in maps.lines() {
+                let first = line.split_whitespace().next().unwrap_or_default();
+                if let Some((start, end)) = first.split_once('-').filter(|_| !first.ends_with(':')) {
+                    let parse = |hex| usize::from_str_radix(hex, 16).unwrap();
+                    inside = (parse(start)..parse(end)).contains(&address);
+                } else if inside && first == "Rss:" {
+                    return line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 1024;
+                }
+            }
+            0
+        };
+        let mut sizes = Vec::new();
+        while let Some(batch) = rx.recv().await {
+            let batch = batch.unwrap();
+            let bytes = batch.column(0).as_binary::<i32>().value(0);
+            assert!(bytes.iter().all(|&b| b == 7));
+            sizes.push(bytes.len());
+            let address = bytes.as_ptr() as usize;
+            assert_eq!(address % 4096, 0, "a chunk is a mapping of its own");
+            assert!(resident(address) >= bytes.len());
+            let before = resident(address);
+            drop(batch);
+            assert!(resident(address) < before, "the memory of a dropped chunk is still held");
+        }
+        assert_eq!(sizes, [INDEX_CHUNK_BYTES, INDEX_CHUNK_BYTES, 5]);
     }
 
     /// The reader of the stream is gone (a cancelled query): writing stops instead of building
